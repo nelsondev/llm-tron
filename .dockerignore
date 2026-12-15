@@ -1,0 +1,7 @@
+__pycache__
+*.pyc
+.git
+web/frontend/node_modules
+web/frontend/dist
+
+.private
