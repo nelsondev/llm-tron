@@ -2,6 +2,8 @@
 
 LLM-Tron is a self-hosted workspace for preparing datasets, fine-tuning language models with LoRA, and evaluating the results. It brings the workflow into a simple UI, from your first examples to a finished adapter.
 
+Many training interfaces are designed to run alongside the GPU doing the work. LLM-Tron separates the interface from the worker: host the app locally and connect a GPU machine wherever it is, whether that is another computer on your network or a cloud GPU VM. The worker connects outward to the app, so it does not need an inbound port.
+
 ## Features
 
 - Create projects and import or edit JSONL examples.
@@ -12,6 +14,8 @@ LLM-Tron is a self-hosted workspace for preparing datasets, fine-tuning language
 - Run the app and worker on your own infrastructure.
 
 ## Quick start
+
+### 1. Start the app
 
 Run the published application image with Docker:
 
@@ -28,7 +32,29 @@ docker run -d \
 
 Open **http://127.0.0.1:8765** and create the administrator account. Your data is stored in the `llm-tron-data` Docker volume. The command above binds to this machine. For a worker on another machine, bind to a LAN-accessible address and use that address for pairing.
 
-To train or evaluate, choose **Settings → Worker & GPU → Connect worker**. Start the published NVIDIA worker container on your GPU machine, then approve its pairing code in the app. See the [worker setup guide](docs/WORKER.md) for the Docker command and requirements.
+### 2. Connect a GPU worker
+
+On your NVIDIA GPU machine, install Docker, a compatible NVIDIA driver, and NVIDIA Container Toolkit. Start the worker with an app address it can reach:
+
+```sh
+docker run -d \
+  --name llm-tron-worker \
+  --restart unless-stopped \
+  --gpus all \
+  -e LLM_TRON_URL=http://192.168.1.10:8765 \
+  -v llm-tron-worker:/work \
+  ghcr.io/nelsondev/llm-tron/worker:v1.0
+```
+
+Replace the example address with your app host's address. If the worker runs on another machine, make sure the app's port is bound to an address the worker can reach. A cloud worker also needs a network route to your app. HTTP traffic is unencrypted, so use a trusted network; HTTPS is supported too.
+
+Find the worker's pairing code:
+
+```sh
+docker logs llm-tron-worker
+```
+
+In the app, open **Settings → Worker & GPU → Connect worker**, enter the code, check the worker name, and approve it. The worker connects automatically and keeps its credential in the `llm-tron-worker` volume. The pairing dialog also provides a ready-to-copy command. See the [worker setup guide](docs/WORKER.md) for private CAs and other hardware.
 
 ## Container images
 
