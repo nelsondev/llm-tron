@@ -104,7 +104,7 @@ Validation loss and exact-match scores are useful signals, not proof that a mode
 - [Deployment and setup](docs/README.md) — app, worker, storage, authentication, and alternative hardware paths
 - [Worker guide](docs/WORKER.md) — configuration, devices, and operations
 - [Implementation guide](docs/LLM_UNDERSTANDING.md) — architecture, data flow, capabilities, and limitations
-- [Release workflow](.github/README.md) — publishing container images and release archives
+- [Release workflow](docs/RELEASING.md) — publishing container images and release archives
 
 ## Development
 
