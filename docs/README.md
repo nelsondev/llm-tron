@@ -4,7 +4,17 @@ LLM-Tron is a self-hosted interface and API for managing datasets, training LoRA
 
 ## Portable deployment
 
-Build and run the application with Docker Compose:
+To use the published application image with Docker Compose:
+
+```sh
+export LLM_TRON_IMAGE=ghcr.io/nelsondev/llm-tron/web:v1.0
+docker compose -f deploy/compose.app.yaml pull
+docker compose -f deploy/compose.app.yaml up -d --no-build
+```
+
+For local HTTP only, set `LLM_TRON_SECURE_COOKIES=0` first. For shared use, serve the application over HTTPS with secure cookies.
+
+To build and run from source instead:
 
 ```sh
 docker compose -f deploy/compose.app.yaml up -d --build
@@ -12,7 +22,7 @@ docker compose -f deploy/compose.app.yaml up -d --build
 
 At first launch, open the UI, create the administrator account and choose whether registration is closed, administrator-managed, or open. Only the first account is an administrator. Change registration policy and optional password length and complexity requirements later in Settings. Password rules default to unrestricted and apply only to new or changed passwords. The UI listens on `127.0.0.1:8765` by default. Use `LLM_TRON_BIND` and `LLM_TRON_PORT` to change the host binding. Put it behind your existing HTTPS reverse proxy and give the worker an HTTPS URL reachable from its host. The app keeps projects, dataset snapshots, run records, and uploaded artifacts in the `llm-tron-data` Docker volume. Back it up before replacing it.
 
-For the simplest worker setup, serve the app over HTTPS and choose **Settings → Worker & GPU → Connect worker** as an administrator. Clone the repository on the GPU host, run the command shown in the UI, and paste the single-use code at the prompt. The code expires after ten minutes; the launcher stores a new worker credential in a restricted local file and selects the worker configuration. It will not overwrite an existing credential or replace a Compose worker. Host drivers and any required container runtime still need to be installed. The Linux container worker uses UID 1000; run pairing as that user or root. For a private CA, pass `--ca-file /path/to/ca.pem` on the GPU host. Only connect one worker at a time. See [WORKER.md](WORKER.md).
+For the simplest worker setup, serve the app over HTTPS and choose **Settings → Worker & GPU → Connect worker** as an administrator. Clone the repository on the GPU host, run the command shown in the UI, and paste the single-use code at the prompt. Set `LLM_TRON_WORKER_IMAGE=ghcr.io/nelsondev/llm-tron/worker:v1.0` on an NVIDIA host before running the command to use the published image without building. The code expires after ten minutes; the launcher stores a new worker credential in a restricted local file and selects the worker configuration. It will not overwrite an existing credential or replace a Compose worker. Host drivers and any required container runtime still need to be installed. The Linux container worker uses UID 1000; run pairing as that user or root. For a private CA, pass `--ca-file /path/to/ca.pem` on the GPU host. Only connect one worker at a time. See [WORKER.md](WORKER.md).
 
 For manual setup, set `LLM_TRON_WORKER_TOKEN` for the app before starting it and use the same value on the worker. If the app is already running without that variable, reconfigure it during a safe maintenance window. Existing environment-based tokens continue to work independently of pairing.
 

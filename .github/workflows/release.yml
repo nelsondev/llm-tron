@@ -10,6 +10,10 @@ on:
         description: Existing v-prefixed Git tag to publish
         required: true
         type: string
+      source_commit:
+        description: Optional full source commit SHA (images-only republish)
+        required: false
+        type: string
       images_only:
         description: Publish images without replacing existing release assets
         required: false
@@ -39,19 +43,30 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_VERSION: ${{ inputs.version }}
+          INPUT_SOURCE: ${{ inputs.source_commit }}
+          IMAGES_ONLY: ${{ inputs.images_only }}
         run: |
           if [[ "$EVENT_NAME" == workflow_dispatch ]]; then version="$INPUT_VERSION"; else version="$REF_NAME"; fi
           if [[ ! "$version" =~ ^v[A-Za-z0-9_][A-Za-z0-9_.-]{0,125}$ ]]; then
             echo 'Select a valid v-prefixed Docker tag.' >&2
             exit 1
           fi
+          source="$version"
+          if [[ -n "$INPUT_SOURCE" ]]; then
+            if [[ "$EVENT_NAME" != workflow_dispatch || "$IMAGES_ONLY" != true || ! "$INPUT_SOURCE" =~ ^[a-f0-9]{40}$ ]]; then
+              echo 'An explicit source commit requires images-only and a full lowercase commit SHA.' >&2
+              exit 1
+            fi
+            source="$INPUT_SOURCE"
+          fi
           repository="${REPOSITORY,,}"
           echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "source=$source" >> "$GITHUB_OUTPUT"
           echo "web=ghcr.io/${repository}/web:${version}" >> "$GITHUB_OUTPUT"
           echo "worker=ghcr.io/${repository}/worker:${version}" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
-          ref: ${{ steps.names.outputs.version }}
+          ref: ${{ steps.names.outputs.source }}
       - uses: docker/login-action@v3
         with:
           registry: ghcr.io
@@ -61,12 +76,12 @@ jobs:
         env:
           IMAGE: ${{ steps.names.outputs.web }}
           SOURCE: ${{ github.server_url }}/${{ github.repository }}
-        run: docker build --label "org.opencontainers.image.source=$SOURCE" -f web/Dockerfile -t "$IMAGE" .
+        run: docker build --label "org.opencontainers.image.source=$SOURCE" --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" -f web/Dockerfile -t "$IMAGE" .
       - name: Build NVIDIA worker image
         env:
           IMAGE: ${{ steps.names.outputs.worker }}
           SOURCE: ${{ github.server_url }}/${{ github.repository }}
-        run: docker build --label "org.opencontainers.image.source=$SOURCE" -f worker/nvidia/Dockerfile.trainer -t "$IMAGE" worker/nvidia
+        run: docker build --label "org.opencontainers.image.source=$SOURCE" --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" -f worker/nvidia/Dockerfile.trainer -t "$IMAGE" worker/nvidia
       - name: Publish images to GitHub Container Registry
         env:
           WEB_IMAGE: ${{ steps.names.outputs.web }}

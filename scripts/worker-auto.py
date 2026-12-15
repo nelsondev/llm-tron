@@ -182,7 +182,7 @@ def pair_and_start(args, backend, found):
     print('Worker paired. Starting the selected worker; this may take a while on the first run.', flush=True)
     if backend == 'mps':
         return subprocess.call(['bash', str(ROOT / 'scripts/install-macos.sh')], env=env)
-    return subprocess.call(compose + ['up', '-d', '--build', '--no-recreate'], env=env)
+    return subprocess.call(compose + ['up', '-d', '--no-build' if env.get('LLM_TRON_WORKER_IMAGE') else '--build', '--no-recreate'], env=env)
 
 
 def main():
@@ -230,7 +230,7 @@ def main():
         if existing:
             raise ValueError('A worker Compose container already exists. It was not started, stopped, or replaced; inspect it before making changes.')
         print('Starting a new worker; existing containers and work directories are not replaced.', flush=True)
-        return subprocess.call(compose + ['up', '-d', '--build', '--no-recreate'], env=env)
+        return subprocess.call(compose + ['up', '-d', '--no-build' if env.get('LLM_TRON_WORKER_IMAGE') else '--build', '--no-recreate'], env=env)
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         print(f'Worker setup: {exc}', file=sys.stderr)
         return 1

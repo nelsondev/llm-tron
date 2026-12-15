@@ -15,32 +15,39 @@ The application serves the UI and API from one container. A separate worker conn
 
 ## Quick start
 
-Start the application with Docker Compose:
+Start the application with Docker Compose and the published image:
 
 ```sh
 git clone https://github.com/nelsondev/llm-tron.git
 cd llm-tron
 
+export LLM_TRON_IMAGE=ghcr.io/nelsondev/llm-tron/web:v1.0
 export LLM_TRON_SECURE_COOKIES=0  # Local HTTP only
-docker compose -f deploy/compose.app.yaml up -d --build
+docker compose -f deploy/compose.app.yaml pull
+docker compose -f deploy/compose.app.yaml up -d --no-build
 ```
 
 Open **http://127.0.0.1:8765** and create the administrator account. The app stores data in a Docker volume.
 
-To train or evaluate, serve the app over HTTPS and open **Settings → Worker & GPU → Connect worker** as an administrator. On the GPU machine, clone this repository, run the displayed command, and paste the single-use pairing code when prompted. The launcher selects a GPU backend and starts a new worker.
+To train or evaluate, serve the app over HTTPS and open **Settings → Worker & GPU → Connect worker** as an administrator. On the GPU machine, clone this repository, choose the published NVIDIA image, and run the command shown in the UI:
 
-Host GPU drivers and any required container runtime must already be installed. For HTTPS, storage, existing workers, private CAs, and manual setup, see the [deployment guide](docs/README.md). Complete administrator setup before making the app accessible to others.
+```sh
+export LLM_TRON_WORKER_IMAGE=ghcr.io/nelsondev/llm-tron/worker:v1.0
+# Then run the pairing command displayed in the app.
+```
+
+The launcher selects the GPU backend, asks for the single-use pairing code, and starts the worker without building the image locally. The published worker image targets NVIDIA/CUDA and requires an NVIDIA driver and Container Toolkit. Host drivers are still required. For other hardware, omit `LLM_TRON_WORKER_IMAGE` to build the selected worker configuration locally.
+
+For HTTPS, storage, existing workers, private CAs, and alternative hardware, see the [deployment guide](docs/README.md) and [worker guide](docs/WORKER.md). Complete administrator setup before making the app accessible to others.
 
 ## Container images
-
-Versioned images are available from [GitHub releases](https://github.com/nelsondev/llm-tron/releases):
 
 ```text
 ghcr.io/nelsondev/llm-tron/web:VERSION
 ghcr.io/nelsondev/llm-tron/worker:VERSION
 ```
 
-The published worker image targets NVIDIA/CUDA. The automatic launcher selects from the included configurations and builds the appropriate worker. AMD ROCm, supported Intel XPU devices, and native Apple Silicon MPS are experimental. See the [worker guide](docs/WORKER.md) for requirements and setup.
+Replace `VERSION` with a published image tag such as `v1.0`. Archives are available from [GitHub releases](https://github.com/nelsondev/llm-tron/releases). The `v1.0` container images have been updated since the original Git tag and release archives; the image's `org.opencontainers.image.revision` label identifies its source commit.
 
 ## Current scope
 

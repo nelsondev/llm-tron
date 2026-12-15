@@ -5,3 +5,5 @@ Push a `v`-prefixed tag to run the release workflow, or run it manually from the
 The workflow uses the repository's `GITHUB_TOKEN` with package and release permissions. Registry package visibility and any existing package access must be configured in GitHub if necessary. The NVIDIA worker requires a compatible GPU runtime; it is not the ROCm, Intel, or macOS worker build.
 
 For a manual run, select **images only** to publish the image tags without replacing existing release assets.
+
+For an intentional image-only republish from a different source, supply its full commit SHA as `source_commit` and select **images only**. The source revision is recorded in the OCI image label. This does not move the Git tag or replace release archives; those will continue to contain the original tagged source and images. Normally, publish a new version tag instead.
