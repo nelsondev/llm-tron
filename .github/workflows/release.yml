@@ -10,6 +10,11 @@ on:
         description: Existing v-prefixed Git tag to publish
         required: true
         type: string
+      images_only:
+        description: Publish images without replacing existing release assets
+        required: false
+        default: false
+        type: boolean
 
 permissions:
   contents: write
@@ -42,8 +47,8 @@ jobs:
           fi
           repository="${REPOSITORY,,}"
           echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "web=ghcr.io/${repository}-web:${version}" >> "$GITHUB_OUTPUT"
-          echo "worker=ghcr.io/${repository}-worker-nvidia:${version}" >> "$GITHUB_OUTPUT"
+          echo "web=ghcr.io/${repository}/web:${version}" >> "$GITHUB_OUTPUT"
+          echo "worker=ghcr.io/${repository}/worker:${version}" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           ref: ${{ steps.names.outputs.version }}
@@ -70,6 +75,7 @@ jobs:
           docker push "$WEB_IMAGE"
           docker push "$WORKER_IMAGE"
       - name: Package image archives
+        if: ${{ !inputs.images_only }}
         env:
           WEB_IMAGE: ${{ steps.names.outputs.web }}
           WORKER_IMAGE: ${{ steps.names.outputs.worker }}
@@ -81,6 +87,7 @@ jobs:
           printf '%s\n' 'Restore the worker archive: cat llm-tron-worker-nvidia.tar.gz.part* | gunzip | docker load' 'Restore the web archive: gunzip -c llm-tron-web.tar.gz | docker load' > release/README.txt
           (cd release && sha256sum llm-tron-web.tar.gz llm-tron-worker-nvidia.tar.gz.part* > SHA256SUMS)
       - name: Upload workflow artifacts
+        if: ${{ !inputs.images_only }}
         uses: actions/upload-artifact@v4
         with:
           name: container-archives
@@ -89,6 +96,7 @@ jobs:
           retention-days: 7
           compression-level: 0
       - name: Publish GitHub release
+        if: ${{ !inputs.images_only }}
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ steps.names.outputs.version }}
