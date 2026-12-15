@@ -35,7 +35,7 @@ spec:
       enableServiceLinks: false
       containers:
         - name: app
-          image: registry.home.lab/llm-tron:worker-pairing-20261215
+          image: registry.home.lab/llm-tron:outbound-pairing-20261215
           imagePullPolicy: Always
           env:
             - name: LLM_TRON_TRAINING_ENABLED

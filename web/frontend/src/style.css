@@ -440,3 +440,4 @@ input[type=checkbox], input[type=radio], input[type=range] { accent-color:var(--
 .pairing-warning { color:#eac08c; font-size:12px; line-height:1.5; }
 .worker-credentials { margin-top:16px; border-top:1px solid var(--ui-rule); padding-top:12px; }
 .worker-credential { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:8px 0; color:#d1ccd7; font-size:12px; overflow-wrap:anywhere; }
+.pairing-candidate { margin-top:12px; padding:12px; border:1px solid var(--ui-rule); background:#15151c; }

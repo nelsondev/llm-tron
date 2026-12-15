@@ -1,26 +1,40 @@
-# LLM-Tron GPU worker
+# Connect a GPU worker
 
-The worker connects to the app over HTTPS and handles one training or inference task at a time. It does not listen on a port or need the Docker socket. The app URL is set on the worker with `LLM_TRON_URL`; authentication uses a token file and an optional private CA file. Its persistent work directory contains cached model downloads, local job inputs and checkpoints.
+The worker executes one training or evaluation job at a time and connects to LLM-Tron over HTTPS. It does not need an inbound port or access to the Docker socket.
 
-## Pair a new worker
+## NVIDIA setup
 
-An administrator can open **Settings → Worker & GPU → Connect worker** over HTTPS to create a single-use code valid for ten minutes. From a checkout on the GPU host, run the displayed `python3 scripts/worker-auto.py pair --url https://…` command and paste the code at the prompt. The code is not placed in the command or shell history. Stop any existing worker and wait for it to show offline before redeeming the code; the app tracks only one worker. For a private CA, add `--ca-file /path/to/ca.pem`. To use the published NVIDIA image instead of building locally, first set `LLM_TRON_WORKER_IMAGE=ghcr.io/nelsondev/llm-tron/worker:v1.0`. The launcher detects the backend, creates a credential file at `~/.config/llm-tron-worker/token`, and starts a new worker using `~/.local/share/llm-tron-worker` for its work. Override these locations using `LLM_TRON_CONFIG_DIR` and `LLM_TRON_WORK_DIR`. On Linux, run as UID 1000 or root; existing directories must be owned and accessible by UID 1000. It does not overwrite a token or an existing Compose worker. If `LLM_TRON_WORKER_IMAGE` is set, Compose pulls or uses that image without building; otherwise it builds the selected backend locally. Set an image appropriate for the detected hardware. Apple Silicon uses the existing native installer instead.
+Install a compatible NVIDIA driver, Docker, and NVIDIA Container Toolkit on the GPU host. Then start the published worker, replacing the URL with your app's HTTPS address:
 
-If the build or startup fails after pairing, the token is retained in the config directory. Inspect the error and the worker container before retrying; do not delete the credential or work directory. Set `LLM_TRON_URL`, `LLM_TRON_CONFIG_DIR`, and `LLM_TRON_WORK_DIR` to the same values and use `python3 scripts/worker-auto.py up` only if no Compose worker container was created. Otherwise inspect the existing container and use the matching Compose file to recover it. Paired credentials can be revoked by an administrator in Settings once queued and active work has finished. Revoking a credential does not rotate an existing `LLM_TRON_WORKER_TOKEN`.
+```sh
+docker run -d \
+  --name llm-tron-worker \
+  --restart unless-stopped \
+  --gpus all \
+  -e LLM_TRON_URL=https://your-app-host \
+  -v llm-tron-worker:/work \
+  ghcr.io/nelsondev/llm-tron/worker:v1.0
+```
 
-## Automatic selection
+The worker creates a pairing request and prints a short code. Find it with:
 
-On the GPU host, run `python3 scripts/worker-auto.py detect` to inspect the detected vendor and selected backend. After setting `LLM_TRON_URL`, `LLM_TRON_CONFIG_DIR` and `LLM_TRON_WORK_DIR` as described in the [deployment guide](README.md), run `python3 scripts/worker-auto.py up` to build and start a **new** worker. The launcher chooses the existing CUDA, ROCm or Intel XPU Compose file and derives device group IDs on Linux. It refuses to replace an existing Compose worker. `config` prints the selected file without displaying credentials. When multiple GPU vendors are detected, set `LLM_TRON_BACKEND=cuda`, `rocm`, or `xpu` explicitly; for multiple Intel devices, set `LLM_TRON_RENDER_DEVICE` too. The launcher requires a local Docker context because it detects devices on the machine where it runs.
+```sh
+docker logs llm-tron-worker
+```
 
-On Apple Silicon macOS, `detect` selects MPS and `up` runs the existing native installer; set `LLM_TRON_URL` and `LLM_TRON_TOKEN_FILE` first. Docker on macOS does not provide this native MPS path. The installer refuses to overwrite an existing installation.
+In the app, open **Settings → Worker & GPU → Connect worker**, enter the code, check the worker name, and approve it. The worker connects automatically and stores its credential in the `llm-tron-worker` volume. Pairing requests expire after ten minutes; the worker requests a new code if needed. Stop any existing worker and wait until it shows offline before approving another.
 
-Detection identifies a vendor and selects a configuration; it does not verify GPU model support, driver compatibility, available memory, or model training compatibility. Host GPU drivers must already be installed. NVIDIA containers also need a configured NVIDIA Container Toolkit. AMD and Intel require their host devices and compatible kernel drivers. No drivers are installed or modified by the launcher. Experimental backends still require hardware validation. The existing manual configurations remain available:
+For an app using a private CA, add these options to `docker run` before the image name, replacing the host path with your certificate:
 
-- NVIDIA CUDA: `nvidia/Dockerfile.trainer` and `../deploy/compose.worker-nvidia.yaml`.
-- AMD ROCm: `nvidia/Dockerfile.rocm` and `../deploy/compose.worker-rocm.yaml` (hardware validation pending).
-- Intel XPU: `nvidia/Dockerfile.xpu` and `../deploy/compose.worker-intel.yaml` (hardware validation pending; the selected Intel runtime targets supported Arc-class GPUs, not UHD 630).
-- Apple Silicon: `scripts/install-macos.sh` installs a native PyTorch MPS worker and launch agent (hardware validation pending). This path uses Metal through MPS; it does not use MLX.
+```sh
+-v /absolute/path/to/ca.pem:/config/ca.pem:ro \
+-e LLM_TRON_CA_FILE=/config/ca.pem
+```
 
-Set `LLM_TRON_DEVICE` to `cuda`, `rocm`, `xpu`, `mps`, or `auto`. Expose only the desired GPU(s) to the container using the host runtime; the worker uses the first visible device for its jobs. `nvidia/diagnose.py` checks GPU discovery and a tiny forward/backward operation without downloading a model. Follow [the main deployment instructions](README.md) for commands and limitations.
+The work volume contains the worker credential, model downloads, local job inputs, and checkpoints. Back it up as appropriate. Paired credentials can be revoked in Settings after queued and active work has finished.
 
-A successful device diagnostic does not prove that a particular model, context length, or optimizer will fit or run on that GPU. The current trainer supports FP16 LoRA for compatible causal language models; QLoRA and multi-GPU training are not implemented. Apple MPS and other backends may lack individual operations used by a model; failures are reported rather than silently moving the run to a different device.
+Existing workers configured with `LLM_TRON_TOKEN_FILE` continue to use their current credential. The previous helper-based setup remains available for existing installations.
+
+## Other hardware
+
+The published worker image targets NVIDIA/CUDA. AMD ROCm, supported Intel XPU devices, and native Apple Silicon MPS have experimental configurations that require hardware validation; no prebuilt worker images for those paths are currently published. GPU drivers and device access must be configured on the host. Detection alone does not establish model, driver, or training compatibility. See the [implementation guide](LLM_UNDERSTANDING.md) for current support and limitations.

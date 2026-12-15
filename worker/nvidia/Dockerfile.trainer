@@ -2,6 +2,8 @@ FROM pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime
 RUN pip install --no-cache-dir torch==2.5.1 transformers==4.48.3 peft==0.14.0 accelerate==1.3.0
 ENV PYTHONUNBUFFERED=1 HF_HOME=/work/cache
 WORKDIR /worker
-COPY train.py runner.py inference.py device.py diagnose.py /worker/
+USER root
+RUN mkdir -p /work && chown 1000:1000 /work
+COPY train.py runner.py inference.py device.py diagnose.py pairing.py /worker/
 USER 1000:1000
 ENTRYPOINT ["python", "/worker/runner.py"]

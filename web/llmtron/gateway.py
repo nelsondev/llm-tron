@@ -286,6 +286,52 @@ def create_gateway(data_dir, core_address):
             return response
         finally: conn.close()
 
+    @app.post('/api/v1/worker/requests')
+    @csrf.exempt
+    @limiter.limit('10 per minute')
+    def create_worker_request():
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict): return jsonify(error='A JSON object is required'), 400
+        try:
+            with database(root / 'llm-tron.sqlite3') as conn:
+                result = worker_auth.create_device_request(conn, data.get('name'), data.get('credential_hash'), data.get('poll_hash'))
+        except ValueError as exc: return jsonify(error=str(exc)), 400
+        return jsonify(result), 201
+
+    @app.post('/api/v1/worker/requests/status')
+    @csrf.exempt
+    @limiter.limit('30 per minute')
+    def worker_request_status():
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict): return jsonify(error='A JSON object is required'), 400
+        with database(root / 'llm-tron.sqlite3') as conn:
+            state = worker_auth.device_request_status(conn, data.get('request_id'), data.get('poll_secret'))
+        if state == 'invalid': return jsonify(error='Pairing request not found'), 404
+        return jsonify(state=state)
+
+    @app.post('/api/v1/settings/worker-requests/lookup')
+    @limiter.limit('10 per minute')
+    def lookup_worker_request():
+        if not admin(): return jsonify(error='Administrator access required'), 403
+        with database(root / 'llm-tron.sqlite3') as conn:
+            row = worker_auth.device_request_by_code(conn, payload().get('code'))
+        if not row or row['approved_at'] is not None: return jsonify(error='Code is invalid, expired, or already used'), 404
+        return jsonify(name=row['name'], expires_at=row['expires_at'])
+
+    @app.post('/api/v1/settings/worker-requests/approve')
+    @limiter.limit('10 per minute')
+    def approve_worker_request():
+        if not admin(): return jsonify(error='Administrator access required'), 403
+        try:
+            with database(root / 'llm-tron.sqlite3') as conn:
+                approved = worker_auth.approve_device_request(conn, payload().get('code'))
+        except worker_auth.WorkerOnline:
+            return jsonify(error='An existing worker is online. Stop it and wait until it is offline before approving another.'), 409
+        except worker_auth.WorkerBusy:
+            return jsonify(error='Wait for active or recovering work to reach a terminal state before approving another worker.'), 409
+        if not approved: return jsonify(error='Code is invalid, expired, or already used'), 404
+        return jsonify(ok=True)
+
     @app.post('/api/v1/settings/worker-pairing')
     @limiter.limit('10 per minute')
     def create_worker_pairing():

@@ -15,9 +15,10 @@ from pathlib import Path
 BASE = os.environ['LLM_TRON_URL'].rstrip('/')
 if not BASE.startswith('https://'):
     raise SystemExit('HTTPS is required')
-TOKEN = Path(os.environ['LLM_TRON_TOKEN_FILE']).read_text().strip()
-CONTEXT = ssl.create_default_context(cafile=os.environ.get('LLM_TRON_CA_FILE') or None)
 WORK = Path(os.environ.get('LLM_TRON_WORK_DIR', '/work'))
+_token_file = os.environ.get('LLM_TRON_TOKEN_FILE')
+TOKEN = Path(_token_file).read_text().strip() if _token_file else None
+CONTEXT = ssl.create_default_context(cafile=os.environ.get('LLM_TRON_CA_FILE') or None)
 ACTIVE = WORK / 'active-attempt.json'
 NAME = os.environ.get('LLM_TRON_WORKER_NAME', 'gpu-worker')
 WORKER_DIR = Path(__file__).resolve().parent
@@ -178,8 +179,12 @@ def execute(job):
 
 
 def main():
+    global TOKEN
     WORK.mkdir(parents=True, exist_ok=True)
     os.umask(0o077)
+    if TOKEN is None:
+        from pairing import ensure_credential
+        TOKEN = ensure_credential(BASE, WORK, CONTEXT, NAME)
     while True:
         try:
             task_active = WORK / 'active-task.json'
