@@ -35,9 +35,11 @@ spec:
       enableServiceLinks: false
       containers:
         - name: app
-          image: registry.home.lab/llm-tron:outbound-pairing-20261215
+          image: registry.home.lab/llm-tron:http-pairing-20261215
           imagePullPolicy: Always
           env:
+            - name: LLM_TRON_SECURE_COOKIES
+              value: "1"
             - name: LLM_TRON_TRAINING_ENABLED
               value: "1"
             - name: LLM_TRON_WORKER_TOKEN

@@ -5,9 +5,9 @@ if [[ "$(uname -s)" != Darwin || "$(uname -m)" != arm64 ]]; then
   echo 'This installer requires Apple Silicon macOS.' >&2
   exit 1
 fi
-: "${LLM_TRON_URL:?Set the HTTPS URL of your LLM-Tron app}"
+: "${LLM_TRON_URL:?Set the HTTP or HTTPS URL of your LLM-Tron app}"
 : "${LLM_TRON_TOKEN_FILE:?Set the path to a file containing the worker token}"
-case "$LLM_TRON_URL" in https://*) ;; *) echo 'The app URL must use HTTPS.' >&2; exit 1;; esac
+case "$LLM_TRON_URL" in http://*|https://*) ;; *) echo 'The app URL must use HTTP or HTTPS.' >&2; exit 1;; esac
 [[ -r "$LLM_TRON_TOKEN_FILE" ]] || { echo 'Worker token file is not readable.' >&2; exit 1; }
 worker_root="${LLM_TRON_MAC_WORKER_DIR:-$HOME/Library/Application Support/LLM-Tron Worker}"
 plist_path="$HOME/Library/LaunchAgents/org.llm-tron.worker.plist"

@@ -46,7 +46,7 @@ def create_gateway(data_dir, core_address):
         SQLALCHEMY_DATABASE_URI='sqlite:///' + str(root / 'auth.sqlite3'),
         SQLALCHEMY_TRACK_MODIFICATIONS=False, SESSION_TYPE='sqlalchemy',
         SESSION_COOKIE_NAME='llmtron_session', SESSION_COOKIE_HTTPONLY=True,
-        SESSION_COOKIE_SECURE=os.environ.get('LLM_TRON_SECURE_COOKIES', '1') != '0',
+        SESSION_COOKIE_SECURE=os.environ.get('LLM_TRON_SECURE_COOKIES', '0') != '0',
         SESSION_COOKIE_SAMESITE='Lax', PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
         SESSION_CLEANUP_N_REQUESTS=100,
         WTF_CSRF_SSL_STRICT=False, MAX_CONTENT_LENGTH=24 * 1024 * 1024,

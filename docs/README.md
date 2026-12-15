@@ -1,6 +1,6 @@
 # Deploy LLM-Tron
 
-LLM-Tron uses one application container and an optional GPU worker. The worker connects outward to the application over HTTPS; it does not require an inbound port or access to the Docker socket.
+LLM-Tron uses one application container and an optional GPU worker. The worker connects outward to the application over HTTP or HTTPS; it does not require an inbound port or access to the Docker socket.
 
 ## Application
 
@@ -19,7 +19,7 @@ docker run -d \
 
 Visit **http://127.0.0.1:8765** and create the administrator account. The first visitor can perform setup, so complete it before making the app accessible to others.
 
-For shared access, put the app behind an HTTPS reverse proxy and omit `LLM_TRON_SECURE_COOKIES=0`. The worker also requires an HTTPS app URL. If your reverse proxy runs on another host, adjust the Docker port binding to match your network setup.
+For a worker on another machine, change the port binding to a LAN-accessible address, such as `-p 192.168.1.10:8765:8765` (replace the address with your app host’s LAN IP), and enter that address in the pairing dialog. HTTP traffic, including passwords and worker credentials, is unencrypted; use it only on a trusted network. For HTTPS, put the app behind a reverse proxy and set `LLM_TRON_SECURE_COOKIES=1`. Secure cookies are disabled by default so local HTTP works.
 
 ## Worker
 

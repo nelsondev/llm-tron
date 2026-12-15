@@ -107,8 +107,8 @@ def configure(backend, found, environ):
 def pair_and_start(args, backend, found):
     """Redeem a one-use code locally and provision a new worker."""
     url = (args.url or os.environ.get('LLM_TRON_URL', '')).rstrip('/')
-    if not url.startswith('https://'):
-        raise ValueError('Supply the HTTPS app URL with --url.')
+    if not url.startswith(('http://', 'https://')):
+        raise ValueError('Supply the HTTP or HTTPS app URL with --url.')
     config = Path(os.environ.get('LLM_TRON_CONFIG_DIR', str(Path.home() / '.config/llm-tron-worker'))).expanduser().resolve()
     work = Path(os.environ.get('LLM_TRON_WORK_DIR', str(Path.home() / '.local/share/llm-tron-worker'))).expanduser().resolve()
     token_file = config / 'token'
@@ -188,7 +188,7 @@ def pair_and_start(args, backend, found):
 def main():
     parser = argparse.ArgumentParser(description='Detect GPU hardware and select an LLM-Tron worker configuration.')
     parser.add_argument('command', nargs='?', choices=('detect', 'config', 'up', 'pair'), default='detect', help='detect hardware, show configuration, start a worker, or pair and start a new worker')
-    parser.add_argument('--url', help='HTTPS address of the app (for pairing)')
+    parser.add_argument('--url', help='HTTP or HTTPS address of the app (for pairing)')
     parser.add_argument('--ca-file', help='host path to a private CA certificate (for pairing)')
     args = parser.parse_args()
     requested = os.environ.get('LLM_TRON_BACKEND', 'auto').lower()
@@ -224,8 +224,8 @@ def main():
         for key in ('LLM_TRON_URL', 'LLM_TRON_CONFIG_DIR', 'LLM_TRON_WORK_DIR'):
             if not env.get(key):
                 raise ValueError(f'Set {key} before starting the worker.')
-        if not env['LLM_TRON_URL'].startswith('https://'):
-            raise ValueError('LLM_TRON_URL must use HTTPS.')
+        if not env['LLM_TRON_URL'].startswith(('http://', 'https://')):
+            raise ValueError('LLM_TRON_URL must use HTTP or HTTPS.')
         existing = subprocess.run(compose + ['ps', '--all', '--quiet'], env=env, check=True, capture_output=True, text=True).stdout.strip()
         if existing:
             raise ValueError('A worker Compose container already exists. It was not started, stopped, or replaced; inspect it before making changes.')

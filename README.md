@@ -26,9 +26,9 @@ docker run -d \
   ghcr.io/nelsondev/llm-tron/web:v1.0
 ```
 
-Open **http://127.0.0.1:8765** and create the administrator account. Your data is stored in the `llm-tron-data` Docker volume. The command above is for local HTTP access; use HTTPS and secure cookies for shared access.
+Open **http://127.0.0.1:8765** and create the administrator account. Your data is stored in the `llm-tron-data` Docker volume. The command above binds to this machine. For a worker on another machine, bind to a LAN-accessible address and use that address for pairing.
 
-To train or evaluate, serve the app over HTTPS and choose **Settings → Worker & GPU → Connect worker**. Start the published NVIDIA worker container on your GPU machine, then approve its pairing code in the app. See the [worker setup guide](docs/WORKER.md) for the Docker command and requirements.
+To train or evaluate, choose **Settings → Worker & GPU → Connect worker**. Start the published NVIDIA worker container on your GPU machine, then approve its pairing code in the app. See the [worker setup guide](docs/WORKER.md) for the Docker command and requirements.
 
 ## Container images
 
@@ -37,7 +37,7 @@ ghcr.io/nelsondev/llm-tron/web:VERSION
 ghcr.io/nelsondev/llm-tron/worker:VERSION
 ```
 
-Replace `VERSION` with a published image tag such as `v1.0`. The worker image targets NVIDIA/CUDA and requires a compatible driver and NVIDIA Container Toolkit. See the [deployment guide](docs/README.md) for HTTPS, storage, and backups, and the [worker guide](docs/WORKER.md) for setup and other hardware.
+Replace `VERSION` with a published image tag such as `v1.0`. The worker image targets NVIDIA/CUDA and requires a compatible driver and NVIDIA Container Toolkit. See the [deployment guide](docs/README.md) for network access, HTTPS, storage, and backups, and the [worker guide](docs/WORKER.md) for setup and other hardware.
 
 ## Current scope
 

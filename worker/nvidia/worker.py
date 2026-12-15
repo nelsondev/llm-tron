@@ -8,8 +8,8 @@ import urllib.request
 from pathlib import Path
 
 URL = os.environ['LLM_TRON_URL'].rstrip('/')
-if not URL.startswith('https://'):
-    raise SystemExit('LLM_TRON_URL must use HTTPS')
+if not URL.startswith(('http://', 'https://')):
+    raise SystemExit('LLM_TRON_URL must use HTTP or HTTPS')
 TOKEN = Path(os.environ['LLM_TRON_TOKEN_FILE']).read_text().strip()
 if not TOKEN:
     raise SystemExit('Worker token is empty')

@@ -1,20 +1,22 @@
 # Connect a GPU worker
 
-The worker executes one training or evaluation job at a time and connects to LLM-Tron over HTTPS. It does not need an inbound port or access to the Docker socket.
+The worker executes one training or evaluation job at a time and connects to LLM-Tron over HTTP or HTTPS. It does not need an inbound port or access to the Docker socket.
 
 ## NVIDIA setup
 
-Install a compatible NVIDIA driver, Docker, and NVIDIA Container Toolkit on the GPU host. Then start the published worker, replacing the URL with your app's HTTPS address:
+Install a compatible NVIDIA driver, Docker, and NVIDIA Container Toolkit on the GPU host. Then start the published worker, replacing the URL with your app's address as reachable from the GPU machine:
 
 ```sh
 docker run -d \
   --name llm-tron-worker \
   --restart unless-stopped \
   --gpus all \
-  -e LLM_TRON_URL=https://your-app-host \
+  -e LLM_TRON_URL=http://192.168.1.10:8765 \
   -v llm-tron-worker:/work \
   ghcr.io/nelsondev/llm-tron/worker:v1.0
 ```
+
+Replace the example IP with your app host’s LAN address. If the worker runs on another machine, ensure the app’s Docker port is bound to that address. HTTP is unencrypted, including worker credentials and job data, so use a trusted network; HTTPS is also supported.
 
 The worker creates a pairing request and prints a short code. Find it with:
 

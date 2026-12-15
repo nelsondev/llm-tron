@@ -13,8 +13,8 @@ import urllib.request
 from pathlib import Path
 
 BASE = os.environ['LLM_TRON_URL'].rstrip('/')
-if not BASE.startswith('https://'):
-    raise SystemExit('HTTPS is required')
+if not BASE.startswith(('http://', 'https://')):
+    raise SystemExit('LLM_TRON_URL must use HTTP or HTTPS')
 WORK = Path(os.environ.get('LLM_TRON_WORK_DIR', '/work'))
 _token_file = os.environ.get('LLM_TRON_TOKEN_FILE')
 TOKEN = Path(_token_file).read_text().strip() if _token_file else None
