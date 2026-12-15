@@ -1,0 +1,22 @@
+services:
+  worker:
+    image: ${LLM_TRON_WORKER_IMAGE:-llm-tron-worker:rocm}
+    build:
+      context: ../worker/nvidia
+      dockerfile: Dockerfile.rocm
+    restart: unless-stopped
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    group_add:
+      - ${LLM_TRON_RENDER_GID:?Set the GPU render group ID}
+      - ${LLM_TRON_VIDEO_GID:?Set the GPU video group ID}
+    environment:
+      LLM_TRON_URL: ${LLM_TRON_URL:?Set the HTTPS URL of the app}
+      LLM_TRON_WORKER_NAME: ${LLM_TRON_WORKER_NAME:-gpu-worker}
+      LLM_TRON_DEVICE: ${LLM_TRON_DEVICE:-rocm}
+      LLM_TRON_TOKEN_FILE: /config/token
+      LLM_TRON_CA_FILE: ${LLM_TRON_CA_FILE:-}
+    volumes:
+      - ${LLM_TRON_CONFIG_DIR:?Set the directory containing the worker token}:/config:ro
+      - ${LLM_TRON_WORK_DIR:?Set a persistent writable worker directory}:/work

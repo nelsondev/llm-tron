@@ -1,0 +1,17 @@
+services:
+  llm-tron:
+    image: ${LLM_TRON_IMAGE:-llm-tron:local}
+    build:
+      context: ..
+      dockerfile: web/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "${LLM_TRON_BIND:-127.0.0.1}:${LLM_TRON_PORT:-8765}:8765"
+    environment:
+      LLM_TRON_TRAINING_ENABLED: "1"
+      LLM_TRON_WORKER_TOKEN: ${LLM_TRON_WORKER_TOKEN:?Set the same worker token on both containers}
+      LLM_TRON_SECURE_COOKIES: ${LLM_TRON_SECURE_COOKIES:-1}
+    volumes:
+      - llm-tron-data:/data
+volumes:
+  llm-tron-data:

@@ -1,0 +1,150 @@
+"""Transactional job state primitives for the authenticated GPU worker.
+
+The control API is responsible for authenticating callers before using them.
+"""
+import json
+import secrets
+from .store import digest
+from .yumtron import cross_split_warnings, validate_human_label
+
+
+class JobConflict(ValueError):
+    """A requested transition is invalid for the current job state."""
+
+
+def install(db):
+    db.execute('''CREATE TABLE IF NOT EXISTS job_attempts (
+        id INTEGER PRIMARY KEY, run_id INTEGER NOT NULL REFERENCES runs(id),
+        lease_hash TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, error TEXT NOT NULL DEFAULT '')''')
+    db.execute('''CREATE TABLE IF NOT EXISTS job_artifacts (id INTEGER PRIMARY KEY, attempt_id INTEGER NOT NULL REFERENCES job_attempts(id), name TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL, UNIQUE(attempt_id,name))''')
+    db.execute('''CREATE TABLE IF NOT EXISTS job_events (
+        id INTEGER PRIMARY KEY, attempt_id INTEGER NOT NULL REFERENCES job_attempts(id),
+        kind TEXT NOT NULL, message TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
+
+
+def queue_run(db, project_id, run_id):
+    """Queue an immutable draft. Caller must already authorize the user."""
+    run = db.execute('SELECT * FROM runs WHERE id=? AND project_id=?', (run_id, project_id)).fetchone()
+    if run is None:
+        raise LookupError('Run not found')
+    if not db.execute('SELECT 1 FROM versions WHERE id=? AND project_id=? AND deleted_at IS NULL', (run['version_id'], project_id)).fetchone():
+        raise ValueError('This dataset snapshot was removed; choose another snapshot for a new draft')
+    project = db.execute('SELECT task_type FROM projects WHERE id=?', (project_id,)).fetchone()
+    if not project or project['task_type'] != 'text':
+        raise ValueError('The GPU trainer supports text projects only')
+    context = db.execute('SELECT training_block_reason FROM project_context WHERE project_id=?', (project_id,)).fetchone()
+    if context and context['training_block_reason']:
+        raise ValueError(context['training_block_reason'])
+    source_context = db.execute('SELECT split_policy,output_schema FROM project_context WHERE project_id=?', (project_id,)).fetchone()
+    if source_context and source_context['split_policy'] in ('preserve', 'preserve_text'):
+        rows = db.execute('SELECT split,snapshot FROM version_examples WHERE version_id=?', (run['version_id'],)).fetchall()
+        checked = []
+        for record in rows:
+            if record['split'] not in ('train', 'valid'):
+                raise ValueError('Reserved examples cannot enter this training snapshot')
+            item = json.loads(record['snapshot'])
+            if source_context['split_policy'] == 'preserve':
+                validate_human_label(item['input'], json.loads(item['output']), json.loads(source_context['output_schema']))
+            elif not item['output'].strip():
+                raise ValueError('Every training target must be nonempty')
+            item['original_split'] = record['split']
+            checked.append(item)
+        heldout = [dict(row) for row in db.execute('SELECT source_id,input,source_record FROM heldout_examples WHERE project_id=?', (project_id,))]
+        if cross_split_warnings(checked, heldout):
+            raise ValueError('Possible cross-split duplicates require review before training')
+    if run['status'] != 'draft':
+        raise JobConflict('Only a draft can be queued')
+    setting = db.execute("SELECT value FROM app_settings WHERE key='max_sequence_length'").fetchone()
+    if setting and json.loads(run['config']).get('max_seq_length', 512) > int(setting['value']):
+        raise ValueError('Run sequence length exceeds the workspace GPU limit in settings')
+    if not db.execute("SELECT 1 FROM version_examples WHERE version_id=? AND split='train'", (run['version_id'],)).fetchone():
+        raise ValueError('Dataset version has no training examples')
+    size = db.execute("SELECT COALESCE(SUM(LENGTH(CAST(snapshot AS BLOB))),0) FROM version_examples WHERE version_id=? AND split IN ('train','valid')", (run['version_id'],)).fetchone()[0]
+    if size > 6 * 1024 * 1024:
+        raise ValueError('Dataset is too large for this training preset (maximum 6 MiB)')
+    updated = db.execute("UPDATE runs SET status='queued' WHERE id=? AND status='draft'", (run_id,))
+    if updated.rowcount != 1:
+        raise JobConflict('Run changed while queueing')
+
+
+def claim_next(db, worker_capabilities=None):
+    """Claim one job under a write lock; never includes final test examples."""
+    db.execute('BEGIN IMMEDIATE')
+    stale = db.execute("SELECT id,run_id FROM job_attempts WHERE state IN ('preparing','running','cancelling') AND updated_at < datetime('now','-5 minutes')").fetchall()
+    for row in stale:
+        db.execute("UPDATE job_attempts SET state='interrupted',updated_at=CURRENT_TIMESTAMP WHERE id=?", (row['id'],))
+        db.execute("UPDATE runs SET status='interrupted' WHERE id=?", (row['run_id'],))
+        db.execute("INSERT INTO job_events(attempt_id,kind,message) VALUES (?,'state','Worker lease expired; exact resume is unavailable')", (row['id'],))
+    active = db.execute("SELECT 1 FROM job_attempts WHERE state IN ('preparing','running','cancelling') LIMIT 1").fetchone()
+    if active:
+        return None
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='worker_tasks'").fetchone() and db.execute("SELECT 1 FROM worker_tasks WHERE state IN ('running','cancelling')").fetchone():
+        return None
+    capabilities = worker_capabilities or []
+    run = next((row for row in db.execute("SELECT * FROM runs WHERE status='queued' ORDER BY id") if (json.loads(row['config']).get('worker_capability') in capabilities if json.loads(row['config']).get('worker_capability') else not json.loads(row['config']).get('evaluate_recipe') or 'yumtron_recipe_v2' in capabilities)), None)
+    if not run:
+        return None
+    token = secrets.token_urlsafe(32)
+    cur = db.execute("INSERT INTO job_attempts (run_id,lease_hash,state) VALUES (?,?,'preparing')", (run['id'], digest(token)))
+    db.execute("UPDATE runs SET status='preparing' WHERE id=?", (run['id'],))
+    rows = db.execute("SELECT split,snapshot FROM version_examples WHERE version_id=? AND split IN ('train','valid') ORDER BY example_id", (run['version_id'],)).fetchall()
+    config = json.loads(run['config'])
+    return {'attempt_id': cur.lastrowid, 'lease': token, 'run': dict(run),
+            'model_revision': config.get('model_revision'), 'system_prompt': config.get('system_prompt', ''), 'max_seq_length': config.get('max_seq_length', 512), 'evaluate_recipe': config.get('evaluate_recipe', False), 'evaluation_samples': config.get('evaluation_samples', 8), 'settings': {key: config[key] for key in ('steps','lora_rank','learning_rate','seed') if key in config},
+            'dataset': [{'split': row['split'], 'example': json.loads(row['snapshot'])} for row in rows]}
+
+
+def update_attempt(db, attempt_id, lease, state, message=''):
+    if not isinstance(lease, str) or not isinstance(message, str) or len(message) > 4000:
+        raise ValueError('Invalid attempt update')
+    row = db.execute('SELECT * FROM job_attempts WHERE id=?', (attempt_id,)).fetchone()
+    if row is None or not secrets.compare_digest(row['lease_hash'], digest(lease)):
+        raise PermissionError('Invalid attempt lease')
+    if row['state'] == state:
+        return
+    allowed = {'preparing': {'running', 'failed', 'interrupted', 'cancelled'},
+               'running': {'completed', 'failed', 'interrupted', 'cancelled'},
+               'cancelling': {'cancelled', 'failed', 'interrupted'}}
+    if state not in allowed.get(row['state'], set()):
+        raise JobConflict('Invalid job state transition')
+    changed = db.execute('UPDATE job_attempts SET state=?,error=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND state=?',
+                         (state, message if state == 'failed' else '', attempt_id, row['state']))
+    if changed.rowcount != 1:
+        raise JobConflict('Job state changed concurrently')
+    db.execute('UPDATE runs SET status=? WHERE id=?', (state, row['run_id']))
+    db.execute('INSERT INTO job_events (attempt_id,kind,message) VALUES (?,?,?)', (attempt_id, 'state', message or state))
+
+
+def cancel_run(db, project_id, run_id):
+    row = db.execute('SELECT status FROM runs WHERE id=? AND project_id=? AND deleted_at IS NULL', (run_id, project_id)).fetchone()
+    if row is None:
+        raise LookupError('Run not found')
+    if row['status'] == 'queued':
+        db.execute("UPDATE runs SET status='cancelled' WHERE id=? AND status='queued'", (run_id,))
+    elif row['status'] in ('preparing', 'running'):
+        db.execute("UPDATE job_attempts SET state='cancelling',updated_at=CURRENT_TIMESTAMP WHERE run_id=? AND state IN ('preparing','running')", (run_id,))
+        db.execute("UPDATE runs SET status='cancelling' WHERE id=? AND status IN ('preparing','running')", (run_id,))
+    else:
+        raise JobConflict('Run cannot be cancelled in its current state')
+
+
+def attempt_status(db, attempt_id, lease):
+    if not isinstance(lease, str):
+        raise PermissionError('Invalid attempt lease')
+    row = db.execute('SELECT * FROM job_attempts WHERE id=?', (attempt_id,)).fetchone()
+    if row is None or not secrets.compare_digest(row['lease_hash'], digest(lease)):
+        raise PermissionError('Invalid attempt lease')
+    if row['state'] in ('preparing', 'running', 'cancelling'):
+        db.execute('UPDATE job_attempts SET updated_at=CURRENT_TIMESTAMP WHERE id=?', (attempt_id,))
+    return row['state']
+
+
+def append_event(db, attempt_id, lease, message):
+    state = attempt_status(db, attempt_id, lease)
+    if state not in ('preparing', 'running', 'cancelling'):
+        raise JobConflict('Job is no longer active')
+    if not isinstance(message, str) or not 1 <= len(message) <= 4000:
+        raise ValueError('Invalid event message')
+    db.execute('INSERT INTO job_events (attempt_id,kind,message) VALUES (?, ?, ?)', (attempt_id, 'log', message))
+    db.execute('UPDATE job_attempts SET updated_at=CURRENT_TIMESTAMP WHERE id=?', (attempt_id,))

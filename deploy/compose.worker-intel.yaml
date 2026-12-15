@@ -1,0 +1,20 @@
+services:
+  worker:
+    image: ${LLM_TRON_WORKER_IMAGE:-llm-tron-worker:intel-xpu}
+    build:
+      context: ../worker/nvidia
+      dockerfile: Dockerfile.xpu
+    restart: unless-stopped
+    devices:
+      - ${LLM_TRON_RENDER_DEVICE:-/dev/dri/renderD128}:${LLM_TRON_RENDER_DEVICE:-/dev/dri/renderD128}
+    group_add:
+      - ${LLM_TRON_RENDER_GID:?Set the GPU render device group ID}
+    environment:
+      LLM_TRON_URL: ${LLM_TRON_URL:?Set the HTTPS URL of the app}
+      LLM_TRON_WORKER_NAME: ${LLM_TRON_WORKER_NAME:-gpu-worker}
+      LLM_TRON_DEVICE: ${LLM_TRON_DEVICE:-xpu}
+      LLM_TRON_TOKEN_FILE: /config/token
+      LLM_TRON_CA_FILE: ${LLM_TRON_CA_FILE:-}
+    volumes:
+      - ${LLM_TRON_CONFIG_DIR:?Set the directory containing the worker token}:/config:ro
+      - ${LLM_TRON_WORK_DIR:?Set a persistent writable worker directory}:/work

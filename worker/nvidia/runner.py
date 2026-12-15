@@ -1,0 +1,247 @@
+"""Authenticated, outbound-only single-job GPU worker runner."""
+import json
+import base64
+import os
+import queue
+import signal
+import ssl
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+from pathlib import Path
+
+BASE = os.environ['LLM_TRON_URL'].rstrip('/')
+if not BASE.startswith('https://'):
+    raise SystemExit('HTTPS is required')
+TOKEN = Path(os.environ['LLM_TRON_TOKEN_FILE']).read_text().strip()
+CONTEXT = ssl.create_default_context(cafile=os.environ.get('LLM_TRON_CA_FILE') or None)
+WORK = Path(os.environ.get('LLM_TRON_WORK_DIR', '/work'))
+ACTIVE = WORK / 'active-attempt.json'
+NAME = os.environ.get('LLM_TRON_WORKER_NAME', 'gpu-worker')
+WORKER_DIR = Path(__file__).resolve().parent
+
+
+def post(path, value):
+    req = urllib.request.Request(BASE + path, data=json.dumps(value).encode(), headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + TOKEN}, method='POST')
+    with urllib.request.urlopen(req, context=CONTEXT, timeout=10) as response:
+        return json.load(response)
+
+
+def heartbeat():
+    from device import gpu_cards
+    backend, cards = gpu_cards()
+    post('/api/v1/worker/heartbeat', {'name': NAME, 'details': {'gpus': cards, 'backend': backend, 'training_supported': bool(cards), 'capabilities':['yumtron_recipe_v2','recipe_config_v3','inference_tasks_v1','dynamic_model_v1'], 'max_seq_length':3072}})
+    return cards
+
+
+def report(attempt, lease, action, **kwargs):
+    return post(f'/api/v1/worker/jobs/{attempt}/{action}', {'lease': lease, **kwargs})
+
+
+def upload_artifacts(attempt, lease, directory, require_adapter=False, uploaded=None):
+    output = directory / 'output'
+    if not output.is_dir():
+        if require_adapter:
+            raise RuntimeError('Training did not produce an adapter')
+        return
+    candidates = []
+    manifest = output / 'manifest.json'
+    if manifest.is_file():
+        candidates.append(manifest)
+    evaluation = output / 'evaluation.json'
+    if evaluation.is_file():
+        candidates.append(evaluation)
+    adapter_complete = False
+    for folder in sorted(output.iterdir()):
+        if not folder.is_dir() or not (folder.name == 'adapter' or (folder.name.startswith('checkpoint-') and folder.name[11:].isdigit())):
+            continue
+        config = folder / 'adapter_config.json'
+        weights = folder / 'adapter_model.safetensors'
+        if not config.is_file() or not weights.is_file():
+            continue
+        try:
+            from safetensors import safe_open
+            with safe_open(weights, framework='pt', device='cpu') as handle:
+                if not list(handle.keys()):
+                    continue
+        except Exception:
+            # An interrupted checkpoint write is not a valid artifact.
+            continue
+        candidates.extend([config, weights])
+        if folder.name == 'adapter':
+            adapter_complete = True
+    if require_adapter and (not adapter_complete or not manifest.is_file()):
+        raise RuntimeError('Training did not produce a complete adapter and manifest')
+    for path in candidates:
+        name = str(path.relative_to(output))
+        if uploaded is not None and name in uploaded:
+            continue
+        report(attempt, lease, 'artifact', name=name, content=base64.b64encode(path.read_bytes()).decode('ascii'))
+        if uploaded is not None:
+            uploaded.add(name)
+
+
+def save_active(attempt, lease, intent=None):
+    temporary = ACTIVE.with_suffix('.tmp')
+    temporary.write_text(json.dumps({'attempt_id': attempt, 'lease': lease, 'intent': intent}))
+    temporary.chmod(0o600)
+    os.replace(temporary, ACTIVE)
+
+
+def recover():
+    if ACTIVE.exists():
+        previous = json.loads(ACTIVE.read_text())
+        attempt, lease = previous['attempt_id'], previous['lease']
+        state = report(attempt, lease, 'status')['state']
+        if state in ('preparing', 'running', 'cancelling'):
+            intended = previous.get('intent')
+            final = 'cancelled' if state == 'cancelling' else intended or 'interrupted'
+            if state in ('running', 'cancelling'):
+                upload_artifacts(attempt, lease, WORK / 'runs' / str(attempt), require_adapter=(final == 'completed'))
+            report(attempt, lease, 'update', state=final, message='Worker reconnected; exact resume is unavailable' if final == 'interrupted' else '')
+        ACTIVE.unlink()
+
+
+def execute(job):
+    attempt, lease = job['attempt_id'], job['lease']
+    save_active(attempt, lease)
+    job_dir = WORK / 'runs' / str(attempt)
+    job_dir.mkdir(parents=True, exist_ok=False)
+    job_file = job_dir / 'job.json'
+    job_file.write_text(json.dumps({'model': job['run']['base_model'], 'revision': job.get('model_revision') or '12fd25f77366fa6b3b4b768ec3050bf629380bac', 'dataset': job['dataset'], 'system_prompt': job.get('system_prompt', ''), 'max_seq_length': job.get('max_seq_length', 512), 'evaluate_recipe': job.get('evaluate_recipe', False), 'evaluation_samples': job.get('evaluation_samples', 8), 'settings': job.get('settings', {})}))
+    job_file.chmod(0o600)
+    report(attempt, lease, 'update', state='running')
+    process = subprocess.Popen([sys.executable, str(WORKER_DIR / 'train.py'), str(job_file), str(job_dir / 'output')], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, start_new_session=True)
+    lines = queue.Queue()
+    def read_output():
+        for line in process.stdout:
+            lines.put(line.rstrip()[:4000])
+    reader = threading.Thread(target=read_output, daemon=True)
+    reader.start()
+    next_heartbeat = time.monotonic() + 25
+    next_artifact_scan = time.monotonic() + 5
+    uploaded = set()
+    cancelling = False
+    try:
+        while process.poll() is None or not lines.empty():
+            while not lines.empty():
+                line = lines.get_nowait()
+                if line:
+                    report(attempt, lease, 'event', message=line)
+            if process.poll() is not None:
+                break
+            state = report(attempt, lease, 'status')['state']
+            if time.monotonic() >= next_heartbeat:
+                heartbeat()
+                next_heartbeat = time.monotonic() + 25
+            if time.monotonic() >= next_artifact_scan:
+                upload_artifacts(attempt, lease, job_dir, uploaded=uploaded)
+                next_artifact_scan = time.monotonic() + 5
+            if state == 'cancelling':
+                cancelling = True
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+                try:
+                    process.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    os.killpg(process.pid, signal.SIGKILL)
+                break
+            time.sleep(2)
+        code = process.wait()
+        reader.join(timeout=5)
+        while not lines.empty():
+            line = lines.get_nowait()
+            if line:
+                report(attempt, lease, 'event', message=line)
+        if report(attempt, lease, 'status')['state'] == 'cancelling':
+            cancelling = True
+        final = 'cancelled' if cancelling else 'completed' if code == 0 else 'failed'
+        save_active(attempt, lease, final)
+        upload_artifacts(attempt, lease, job_dir, require_adapter=(final == 'completed'), uploaded=uploaded)
+        report(attempt, lease, 'update', state=final, message='' if code == 0 else f'Trainer exited with code {code}')
+        ACTIVE.unlink()
+    except Exception:
+        if process.poll() == 0 and (job_dir / 'output' / 'manifest.json').is_file():
+            save_active(attempt, lease, 'completed')
+        if process.poll() is None:
+            os.killpg(process.pid, signal.SIGTERM)
+            try:
+                process.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+        raise
+
+
+def main():
+    WORK.mkdir(parents=True, exist_ok=True)
+    os.umask(0o077)
+    while True:
+        try:
+            task_active = WORK / 'active-task.json'
+            if task_active.exists():
+                old=json.loads(task_active.read_text())
+                post(f"/api/v1/worker/tasks/{old['id']}/update",{'lease':old['lease'],'state':'interrupted','error':'Worker restarted during task'})
+                task_active.unlink()
+            cards = heartbeat()
+            recover()
+            if not cards or (cards[0].get('memory_used_mib') is not None and cards[0]['memory_total_mib'] - cards[0]['memory_used_mib'] < 2048):
+                print('Waiting for at least 2 GiB of free GPU memory', flush=True)
+                time.sleep(30)
+                continue
+            job = post('/api/v1/worker/jobs/claim', {'capabilities':['yumtron_recipe_v2','recipe_config_v3','dynamic_model_v1']})['job']
+            if job:
+                execute(job)
+            else:
+                task=post('/api/v1/worker/tasks/claim',{})['task']
+                if task:
+                    task_active.write_text(json.dumps({'id':task['id'],'lease':task['lease']})); task_active.chmod(0o600)
+                    directory=WORK / 'tasks' / str(task['id']);directory.mkdir(parents=True,exist_ok=False)
+                    payload=task['payload'];files=payload.pop('adapter_files',None)
+                    if files:
+                        adapter=directory / 'adapter';adapter.mkdir()
+                        for filename,content in files.items():
+                            if filename not in ('adapter_config.json','adapter_model.safetensors'): raise ValueError('Invalid adapter file')
+                            (adapter / filename).write_bytes(base64.b64decode(content,validate=True))
+                        payload['adapter_path']=str(adapter)
+                    inp=directory / 'input.json';out=directory / 'result.json';inp.write_text(json.dumps(task));inp.chmod(0o600)
+                    log=(directory / 'task.log').open('w')
+                    process=subprocess.Popen([sys.executable,str(WORKER_DIR / 'inference.py'),str(inp),str(out)],stdout=log,stderr=subprocess.STDOUT,text=True,start_new_session=True)
+                    progress=None
+                    cancelling=False
+                    try:
+                        while process.poll() is None:
+                            time.sleep(5);heartbeat()
+                            for line in (directory / 'task.log').read_text(errors='replace').splitlines():
+                                if line.startswith('LLM_TRON_PROGRESS '):
+                                    try: progress=json.loads(line[len('LLM_TRON_PROGRESS '):])
+                                    except ValueError: pass
+                            response=post(f"/api/v1/worker/tasks/{task['id']}/update",{'lease':task['lease'],'state':'running','progress':progress})
+                            if response.get('state')=='cancelling':
+                                cancelling=True
+                                try: os.killpg(process.pid,signal.SIGTERM)
+                                except ProcessLookupError: pass
+                                try: process.wait(timeout=15)
+                                except subprocess.TimeoutExpired: os.killpg(process.pid,signal.SIGKILL);process.wait()
+                                break
+                        log.flush(); output=(directory / 'task.log').read_text()[-3000:]
+                    finally:
+                        if process.poll() is None:
+                            process.terminate()
+                            try: process.wait(timeout=15)
+                            except subprocess.TimeoutExpired: process.kill();process.wait()
+                        log.close()
+                    result=json.loads(out.read_text()) if process.returncode==0 and not cancelling else None
+                    post(f"/api/v1/worker/tasks/{task['id']}/update",{'lease':task['lease'],'state':'cancelled' if cancelling else 'completed' if process.returncode==0 else 'failed','result':result,'error':output if process.returncode and not cancelling else ''})
+                    task_active.unlink()
+        except Exception as exc:
+            print(f'Worker error: {type(exc).__name__}: {exc}', flush=True)
+        time.sleep(5)
+
+
+if __name__ == '__main__':
+    main()

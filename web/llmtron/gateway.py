@@ -1,0 +1,320 @@
+"""Authenticated web gateway in front of the loopback-only control API."""
+import http.client
+import os
+import re
+import secrets
+import threading
+from datetime import timedelta
+from pathlib import Path
+
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHashError, VerificationError
+from flask import Flask, Response, jsonify, request, session
+from flask_limiter import Limiter
+from flask_limiter.util import get_remote_address
+from flask_login import LoginManager, UserMixin, current_user, login_user, logout_user
+from flask_session import Session
+from flask_sqlalchemy import SQLAlchemy
+from flask_wtf.csrf import CSRFError, CSRFProtect, generate_csrf
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
+
+from .app import handler_for
+from .store import database
+from . import jobs, tasks, sweeps
+from http.server import ThreadingHTTPServer
+
+
+def _secret(path):
+    try:
+        with path.open('xb') as f:
+            os.chmod(path, 0o600)
+            f.write(secrets.token_bytes(32))
+    except FileExistsError:
+        pass
+    value = path.read_bytes()
+    if len(value) < 32:
+        raise RuntimeError('Invalid persistent session secret')
+    return value
+
+
+def create_gateway(data_dir, core_address):
+    root = Path(data_dir)
+    root.mkdir(parents=True, exist_ok=True)
+    app = Flask(__name__)
+    app.config.update(SECRET_KEY=_secret(root / 'session-secret'),
+        SQLALCHEMY_DATABASE_URI='sqlite:///' + str(root / 'auth.sqlite3'),
+        SQLALCHEMY_TRACK_MODIFICATIONS=False, SESSION_TYPE='sqlalchemy',
+        SESSION_COOKIE_NAME='llmtron_session', SESSION_COOKIE_HTTPONLY=True,
+        SESSION_COOKIE_SECURE=os.environ.get('LLM_TRON_SECURE_COOKIES', '1') != '0',
+        SESSION_COOKIE_SAMESITE='Lax', PERMANENT_SESSION_LIFETIME=timedelta(hours=12),
+        SESSION_CLEANUP_N_REQUESTS=100,
+        WTF_CSRF_SSL_STRICT=False, MAX_CONTENT_LENGTH=24 * 1024 * 1024,
+        RATELIMIT_STORAGE_URI='memory://')
+    db = SQLAlchemy(app)
+    app.config['SESSION_SQLALCHEMY'] = db
+    Session(app)
+    csrf = CSRFProtect(app)
+    limiter = Limiter(get_remote_address, app=app, default_limits=[])
+    login = LoginManager(app)
+    login.session_protection = 'strong'
+    passwords = PasswordHasher()
+    hash_lock = threading.BoundedSemaphore(1)
+    dummy_hash = passwords.hash('not-a-real-user-password')
+
+    class User(db.Model, UserMixin):
+        __tablename__ = 'accounts'
+        id = db.Column(db.Integer, primary_key=True)
+        username = db.Column(db.String(80), nullable=False, unique=True)
+        password_hash = db.Column(db.String(512), nullable=False)
+        role = db.Column(db.String(16), nullable=False, default='member')
+        enabled = db.Column(db.Boolean, nullable=False, default=True)
+        session_version = db.Column(db.Integer, nullable=False, default=0)
+        @property
+        def is_active(self): return self.enabled
+
+    class Setting(db.Model):
+        __tablename__ = 'account_settings'
+        key = db.Column(db.String(64), primary_key=True)
+        value = db.Column(db.String(128), nullable=False)
+
+    with app.app_context():
+        db.create_all()
+
+    @login.user_loader
+    def load_user(user_id):
+        try:
+            user = db.session.get(User, int(user_id))
+            return user if user and user.enabled and session.get('auth_version') == user.session_version else None
+        except (ValueError, TypeError): return None
+
+    @app.errorhandler(CSRFError)
+    def csrf_error(error): return jsonify(error='Session expired or request verification failed; refresh and retry'), 400
+
+    @app.errorhandler(413)
+    def too_large(error): return jsonify(error='Request is too large'), 413
+
+    @app.errorhandler(429)
+    def rate_limit(error): return jsonify(error='Too many attempts; please wait before trying again'), 429
+
+    @app.after_request
+    def no_cache_api(response):
+        response.headers.setdefault('X-Content-Type-Options', 'nosniff')
+        response.headers.setdefault('X-Frame-Options', 'DENY')
+        response.headers.setdefault('Referrer-Policy', 'same-origin')
+        if request.path.startswith('/api/'):
+            response.headers['Cache-Control'] = 'no-store'
+        elif response.status_code == 200 and re.fullmatch(r'/assets/[A-Za-z0-9_]+-[A-Za-z0-9_-]{8}\.(?:js|css)', request.path):
+            response.headers['Cache-Control'] = 'private, max-age=31536000, immutable'
+        return response
+
+    def payload():
+        value = request.get_json(silent=True)
+        if not isinstance(value, dict): raise ValueError('A JSON object is required')
+        return value
+
+    def credentials(value):
+        username, password = value.get('username'), value.get('password')
+        if not isinstance(username, str) or not 3 <= len(username.strip()) <= 80 or any(not (c.isascii() and (c.isalnum() or c in '._-')) for c in username.strip()):
+            raise ValueError('Username must be 3–80 letters, digits, dots, hyphens or underscores')
+        validate_password(password)
+        return username.strip().lower(), password
+
+    def password_policy():
+        minimum = db.session.get(Setting, 'password_min_length')
+        maximum = db.session.get(Setting, 'password_max_length')
+        rules = {'min_length': int(minimum.value) if minimum else 0,
+                 'max_length': int(maximum.value) if maximum else 0}
+        for kind in ('uppercase', 'lowercase', 'number', 'symbol'):
+            setting = db.session.get(Setting, 'password_require_' + kind)
+            rules['require_' + kind] = bool(setting and setting.value == '1')
+        return rules
+
+    def validate_password(password):
+        if not isinstance(password, str):
+            raise ValueError('Password must be text')
+        rules = password_policy()
+        if len(password) < rules['min_length']:
+            raise ValueError(f"Password must contain at least {rules['min_length']} characters")
+        if rules['max_length'] and len(password) > rules['max_length']:
+            raise ValueError(f"Password must contain at most {rules['max_length']} characters")
+        checks = {'uppercase': str.isupper, 'lowercase': str.islower,
+                  'number': str.isdigit, 'symbol': lambda c: not c.isalnum() and not c.isspace()}
+        for kind, check in checks.items():
+            if rules['require_' + kind] and not any(check(c) for c in password):
+                raise ValueError(f'Password must include a {kind} character')
+
+    def user_data(user): return {'id': user.id, 'username': user.username, 'role': user.role, 'enabled': user.enabled}
+    def policy():
+        setting = db.session.get(Setting, 'registration_policy')
+        return setting.value if setting else 'single'
+    def admin(): return current_user.is_authenticated and current_user.role == 'admin'
+
+    @app.get('/api/v1/auth/session')
+    def session_info():
+        return jsonify(authenticated=current_user.is_authenticated,
+            user=user_data(current_user) if current_user.is_authenticated else None,
+            setup_required=db.session.query(User.id).first() is None,
+            registration_policy=policy(), csrf_token=generate_csrf())
+
+    @app.get('/healthz')
+    def health():
+        return jsonify(ok=True)
+
+    @app.post('/api/v1/auth/setup')
+    @limiter.limit('5 per minute')
+    def setup():
+        try:
+            data = payload(); name, password = credentials(data)
+            registration = data.get('registration_policy')
+            if registration not in ('single', 'admin', 'open'): raise ValueError('Choose an account registration policy')
+            with hash_lock: hashed = passwords.hash(password)
+            db.session.execute(text('BEGIN IMMEDIATE'))
+            if db.session.query(User.id).first() is not None:
+                db.session.rollback(); return jsonify(error='Setup is already complete'), 409
+            user = User(username=name, password_hash=hashed, role='admin')
+            db.session.add_all([user, Setting(key='registration_policy', value=registration)])
+            db.session.commit(); session.clear(); login_user(user, fresh=True); session['auth_version']=user.session_version; session.permanent=True; app.session_interface.regenerate(session)
+            return jsonify(user=user_data(user)), 201
+        except ValueError as exc:
+            db.session.rollback(); return jsonify(error=str(exc)), 400
+
+    @app.post('/api/v1/auth/login')
+    @limiter.limit('10 per minute')
+    def sign_in():
+        data=payload(); username=data.get('username'); password=data.get('password')
+        if not isinstance(username,str) or not isinstance(password,str): return jsonify(error='Invalid username or password'), 401
+        user=db.session.query(User).filter_by(username=username.strip().lower()).first()
+        try:
+            with hash_lock: valid=passwords.verify(user.password_hash if user else dummy_hash, password)
+        except (VerificationError, InvalidHashError): valid=False
+        if not valid or not user or not user.enabled: return jsonify(error='Invalid username or password'), 401
+        with hash_lock:
+            if passwords.check_needs_rehash(user.password_hash): user.password_hash=passwords.hash(password); db.session.commit()
+        session.clear(); login_user(user, fresh=True); session['auth_version']=user.session_version; session.permanent=True; app.session_interface.regenerate(session)
+        return jsonify(user=user_data(user))
+
+    @app.post('/api/v1/auth/logout')
+    def sign_out():
+        logout_user(); session.clear(); return jsonify(ok=True)
+
+    @app.route('/api/v1/auth/users', methods=['GET','POST'])
+    @limiter.limit('10 per minute', methods=['POST'])
+    def users():
+        if request.method == 'GET':
+            if not admin(): return jsonify(error='Administrator access required'), 403
+            return jsonify(users=[user_data(u) for u in db.session.query(User).order_by(User.id)])
+        if policy() == 'single' or (policy() == 'admin' and not admin()): return jsonify(error='Account creation is not available'), 403
+        try:
+            data=payload(); name,password=credentials(data)
+            if db.session.query(User.id).filter_by(username=name).first(): return jsonify(error='Username is unavailable'), 409
+            with hash_lock: hashed=passwords.hash(password)
+            user=User(username=name,password_hash=hashed,role='member'); db.session.add(user); db.session.commit()
+            return jsonify(user=user_data(user)),201
+        except IntegrityError:
+            db.session.rollback(); return jsonify(error='Username is unavailable'),409
+        except ValueError as exc: return jsonify(error=str(exc)),400
+
+    @app.post('/api/v1/auth/password')
+    @limiter.limit('10 per minute')
+    def change_password():
+        if not current_user.is_authenticated: return jsonify(error='Sign in required'),401
+        data=payload(); old=data.get('current_password'); new=data.get('new_password')
+        if not isinstance(old,str): return jsonify(error='Enter your current password'),400
+        try: validate_password(new)
+        except ValueError as exc: return jsonify(error=str(exc)),400
+        try:
+            with hash_lock: passwords.verify(current_user.password_hash,old)
+        except (VerificationError,InvalidHashError): return jsonify(error='Current password is incorrect'),403
+        user=current_user._get_current_object()
+        with hash_lock: user.password_hash=passwords.hash(new)
+        user.session_version += 1
+        db.session.commit(); session.clear(); login_user(user,fresh=True); session['auth_version']=user.session_version; session.permanent=True; app.session_interface.regenerate(session)
+        return jsonify(ok=True)
+
+    @app.put('/api/v1/auth/users/<int:user_id>')
+    def set_user_enabled(user_id):
+        if not admin(): return jsonify(error='Administrator access required'),403
+        user=db.session.get(User,user_id)
+        if not user: return jsonify(error='Account not found'),404
+        if user.role == 'admin': return jsonify(error='The administrator account cannot be disabled'),400
+        enabled=payload().get('enabled')
+        if type(enabled) is not bool: return jsonify(error='Invalid account state'),400
+        user.enabled=enabled; user.session_version += 1; db.session.commit()
+        return jsonify(user=user_data(user))
+
+    @app.route('/api/v1/auth/policy', methods=['GET','PUT'])
+    def registration_policy():
+        if not admin(): return jsonify(error='Administrator access required'),403
+        if request.method == 'PUT':
+            value=payload().get('registration_policy')
+            if value not in ('single','admin','open'): return jsonify(error='Invalid registration policy'),400
+            setting=db.session.get(Setting,'registration_policy'); setting.value=value; db.session.commit()
+        return jsonify(registration_policy=policy())
+
+    @app.route('/api/v1/auth/password-policy', methods=['GET','PUT'])
+    def configure_password_policy():
+        if not admin(): return jsonify(error='Administrator access required'),403
+        if request.method == 'PUT':
+            data = payload()
+            minimum, maximum = data.get('min_length'), data.get('max_length')
+            if type(minimum) is not int or type(maximum) is not int or minimum < 0 or maximum < 0 or (maximum and maximum < minimum):
+                return jsonify(error='Enter nonnegative lengths; the maximum must be zero or at least the minimum'),400
+            kinds = ('uppercase', 'lowercase', 'number', 'symbol')
+            if any(type(data.get('require_' + kind)) is not bool for kind in kinds):
+                return jsonify(error='Choose which complexity rules to enable'),400
+            if maximum and maximum < sum(data['require_' + kind] for kind in kinds):
+                return jsonify(error='Maximum length is too short for the enabled complexity rules'),400
+            updates = [('password_min_length',minimum),('password_max_length',maximum)]
+            updates += [('password_require_' + kind, int(data['require_' + kind])) for kind in kinds]
+            for key, value in updates:
+                setting = db.session.get(Setting,key)
+                if setting: setting.value=str(value)
+                else: db.session.add(Setting(key=key,value=str(value)))
+            db.session.commit()
+        return jsonify(password_policy())
+
+    def proxy():
+        conn=http.client.HTTPConnection(core_address[0], core_address[1], timeout=90)
+        try:
+            headers={key:value for key,value in request.headers if key.lower() in ('authorization','content-type','accept')}
+            conn.request(request.method, request.full_path.rstrip('?'), body=request.get_data(), headers=headers)
+            upstream=conn.getresponse(); content=upstream.read()
+            response=Response(content,status=upstream.status)
+            for key in ('Content-Type','Content-Disposition','X-Content-Type-Options'):
+                if upstream.getheader(key): response.headers[key]=upstream.getheader(key)
+            return response
+        finally: conn.close()
+
+    @app.route('/api/v1/worker/<path:subpath>', methods=['GET','POST','PUT','DELETE'])
+    @csrf.exempt
+    def worker_proxy(subpath): return proxy()
+
+    @app.route('/api/v1/<path:subpath>', methods=['GET','POST','PUT','DELETE'])
+    def api_proxy(subpath):
+        if not current_user.is_authenticated: return jsonify(error='Sign in required'),401
+        if request.path == '/api/v1/settings/gpu' and request.method != 'GET' and not admin():
+            return jsonify(error='Administrator access required'),403
+        return proxy()
+
+    @app.route('/', defaults={'path':''}, methods=['GET'])
+    @app.route('/<path:path>', methods=['GET'])
+    def static_proxy(path): return proxy()
+
+    return app
+
+
+def main():
+    os.umask(0o077)
+    root=Path(os.environ.get('LLM_TRON_DATA_DIR',Path.home()/'.local/share/llm-tron'))
+    # Apply schema upgrades before concurrent requests can race on ALTER TABLE.
+    with database(root/'llm-tron.sqlite3') as db:
+        jobs.install(db); tasks.install(db); sweeps.install(db)
+    core=ThreadingHTTPServer(('127.0.0.1',0),handler_for(root/'llm-tron.sqlite3'))
+    threading.Thread(target=core.serve_forever,daemon=True).start()
+    gateway=create_gateway(root,core.server_address)
+    from waitress import serve
+    serve(gateway,host=os.environ.get('LLM_TRON_HOST','127.0.0.1'),port=int(os.environ.get('LLM_TRON_PORT','8765')),threads=8,max_request_body_size=24*1024*1024)
+
+
+if __name__ == '__main__': main()
