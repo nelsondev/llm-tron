@@ -432,3 +432,11 @@ input[type=checkbox], input[type=radio], input[type=range] { accent-color:var(--
 .btn-danger { display:inline-flex; align-items:center; justify-content:center; min-height:36px; padding:0 12px; border:1px solid #c16b70 !important; background:#8b343d; color:#fff; font-size:13px; font-weight:600; }
 .btn-danger:hover:not(:disabled) { background:#a4424c; }
 .btn-danger:disabled { cursor:not-allowed; opacity:.45; }
+.pairing-dialog { display:flex; flex-direction:column; gap:18px; }
+.pairing-copy { display:flex; align-items:center; justify-content:space-between; gap:12px; width:100%; min-height:44px; margin-top:8px; padding:10px 12px; border:1px solid #514e59; background:#111018; color:#dce5eb; text-align:left; }
+.pairing-copy code { min-width:0; overflow-wrap:anywhere; font:12px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace; }
+.pairing-copy svg { color:#80cdec; }
+.pairing-copy:hover { background:#292a32; }
+.pairing-warning { color:#eac08c; font-size:12px; line-height:1.5; }
+.worker-credentials { margin-top:16px; border-top:1px solid var(--ui-rule); padding-top:12px; }
+.worker-credential { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:8px 0; color:#d1ccd7; font-size:12px; overflow-wrap:anywhere; }

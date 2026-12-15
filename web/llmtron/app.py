@@ -2,7 +2,6 @@
 import json
 import base64
 import hashlib
-import hmac
 import os
 import mimetypes
 import re
@@ -13,7 +12,7 @@ from urllib.parse import urlparse, parse_qs
 from urllib.error import URLError
 
 from .store import database, require_project, project_data, example_data, import_examples, create_version, canonical
-from . import jobs, tasks, sweeps
+from . import jobs, tasks, sweeps, worker_auth
 from .model_search import search_models
 from .export_dataset import export_version
 from .validation import validate_label
@@ -158,8 +157,7 @@ def handler_for(db_path):
                     self.end_headers();self.wfile.write(content)
                     return
                 if path.startswith('/api/v1/worker/tasks'):
-                    expected = os.environ.get('LLM_TRON_WORKER_TOKEN', '')
-                    if not expected or not hmac.compare_digest(self.headers.get('Authorization', ''), 'Bearer ' + expected):
+                    if not worker_auth.authorized(db, self.headers.get('Authorization', '')):
                         return self.send_json(401, {'error':'Unauthorized'})
                     if not training_enabled:
                         return self.send_json(503, {'error':'Worker disabled'})
@@ -287,8 +285,7 @@ def handler_for(db_path):
                     cur=db.execute('INSERT INTO worker_tasks(project_id,kind,payload) VALUES (?,?,?)',(pid,kind,canonical(payload)));db.commit()
                     return self.send_json(201,{'id':cur.lastrowid,'state':'queued'})
                 if path.startswith('/api/v1/worker/jobs'):
-                    expected = os.environ.get('LLM_TRON_WORKER_TOKEN', '')
-                    if not expected or not hmac.compare_digest(self.headers.get('Authorization', ''), 'Bearer ' + expected):
+                    if not worker_auth.authorized(db, self.headers.get('Authorization', '')):
                         return self.send_json(401, {'error': 'Unauthorized'})
                     if not training_enabled:
                         return self.send_json(503, {'error': 'Training is disabled'})
@@ -442,9 +439,7 @@ def handler_for(db_path):
                     db.commit()
                     return self.send_json(200, {'ok': True})
                 if path == '/api/v1/worker/heartbeat' and method == 'POST':
-                    expected = os.environ.get('LLM_TRON_WORKER_TOKEN', '')
-                    supplied = self.headers.get('Authorization', '')
-                    if not expected or not hmac.compare_digest(supplied, 'Bearer ' + expected):
+                    if not worker_auth.authorized(db, self.headers.get('Authorization', '')):
                         return self.send_json(401, {'error': 'Unauthorized'})
                     data = self.read_json()
                     name = data.get('name')

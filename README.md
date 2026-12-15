@@ -21,14 +21,15 @@ Start the application with Docker Compose:
 git clone https://github.com/nelsondev/llm-tron.git
 cd llm-tron
 
-export LLM_TRON_WORKER_TOKEN="$(openssl rand -hex 32)"
 export LLM_TRON_SECURE_COOKIES=0  # Local HTTP only
 docker compose -f deploy/compose.app.yaml up -d --build
 ```
 
-Open **http://127.0.0.1:8765** and create the administrator account. The app stores data in a Docker volume. Save the worker token so you can use it when connecting a worker.
+Open **http://127.0.0.1:8765** and create the administrator account. The app stores data in a Docker volume.
 
-To train or evaluate, connect a worker with the same token and an HTTPS address for the app. See the [deployment guide](docs/README.md) for worker setup, HTTPS, storage, and backups. Complete administrator setup before making the app accessible to others.
+To train or evaluate, serve the app over HTTPS and open **Settings → Worker & GPU → Connect worker** as an administrator. On the GPU machine, clone this repository, run the displayed command, and paste the single-use pairing code when prompted. The launcher selects a GPU backend and starts a new worker.
+
+Host GPU drivers and any required container runtime must already be installed. For HTTPS, storage, existing workers, private CAs, and manual setup, see the [deployment guide](docs/README.md). Complete administrator setup before making the app accessible to others.
 
 ## Container images
 
@@ -39,7 +40,7 @@ ghcr.io/nelsondev/llm-tron/web:VERSION
 ghcr.io/nelsondev/llm-tron/worker:VERSION
 ```
 
-The worker image targets NVIDIA/CUDA. Experimental configurations are also available for AMD ROCm, supported Intel XPU devices, and native Apple Silicon MPS. See the [worker guide](docs/WORKER.md) for requirements and setup.
+The published worker image targets NVIDIA/CUDA. The automatic launcher selects from the included configurations and builds the appropriate worker. AMD ROCm, supported Intel XPU devices, and native Apple Silicon MPS are experimental. See the [worker guide](docs/WORKER.md) for requirements and setup.
 
 ## Current scope
 

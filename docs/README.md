@@ -7,11 +7,14 @@ LLM-Tron is a self-hosted interface and API for managing datasets, training LoRA
 Build and run the application with Docker Compose:
 
 ```sh
-export LLM_TRON_WORKER_TOKEN='replace-with-a-long-random-secret'
 docker compose -f deploy/compose.app.yaml up -d --build
 ```
 
 At first launch, open the UI, create the administrator account and choose whether registration is closed, administrator-managed, or open. Only the first account is an administrator. Change registration policy and optional password length and complexity requirements later in Settings. Password rules default to unrestricted and apply only to new or changed passwords. The UI listens on `127.0.0.1:8765` by default. Use `LLM_TRON_BIND` and `LLM_TRON_PORT` to change the host binding. Put it behind your existing HTTPS reverse proxy and give the worker an HTTPS URL reachable from its host. The app keeps projects, dataset snapshots, run records, and uploaded artifacts in the `llm-tron-data` Docker volume. Back it up before replacing it.
+
+For the simplest worker setup, serve the app over HTTPS and choose **Settings → Worker & GPU → Connect worker** as an administrator. Clone the repository on the GPU host, run the command shown in the UI, and paste the single-use code at the prompt. The code expires after ten minutes; the launcher stores a new worker credential in a restricted local file and selects the worker configuration. It will not overwrite an existing credential or replace a Compose worker. Host drivers and any required container runtime still need to be installed. The Linux container worker uses UID 1000; run pairing as that user or root. For a private CA, pass `--ca-file /path/to/ca.pem` on the GPU host. Only connect one worker at a time. See [WORKER.md](WORKER.md).
+
+For manual setup, set `LLM_TRON_WORKER_TOKEN` for the app before starting it and use the same value on the worker. If the app is already running without that variable, reconfigure it during a safe maintenance window. Existing environment-based tokens continue to work independently of pairing.
 
 On the worker host, prepare a directory containing a file named `token` whose contents match `LLM_TRON_WORKER_TOKEN`, plus a persistent work directory writable by UID 1000. Then run:
 
@@ -22,7 +25,7 @@ export LLM_TRON_WORK_DIR=/absolute/path/to/worker-data
 docker compose -f deploy/compose.worker-nvidia.yaml up -d --build
 ```
 
-The NVIDIA host must have a working driver and NVIDIA Container Toolkit. Model downloads, local checkpoints, and temporary job files are stored in the worker directory. The UI in App settings shows the worker's connection status. `LLM_TRON_URL` is configured on the worker; it is the **app's** address, not a worker listener. With a private CA, place its certificate in the configuration directory and set `LLM_TRON_CA_FILE=/config/ca.pem`. Without that variable, standard system CA certificates are used. Accounts use server-side sessions, Argon2id password hashes and CSRF protection. Existing projects are a shared workspace. Cookies require HTTPS by default; for an isolated local HTTP development instance only, set `LLM_TRON_SECURE_COOKIES=0`. Back up `auth.sqlite3` and `session-secret` along with the app data to preserve accounts and sessions.
+The NVIDIA host must have a working driver and NVIDIA Container Toolkit. Model downloads, local checkpoints, and temporary job files are stored in the worker directory. The UI in App settings shows the worker's connection status. `LLM_TRON_URL` is configured on the worker; it is the **app's** address, not a worker listener. With a private CA, place its certificate in the configuration directory and set `LLM_TRON_CA_FILE=/config/ca.pem`. Without that variable, standard system CA certificates are used. Accounts use server-side sessions, Argon2id password hashes and CSRF protection. Existing projects are a shared workspace. Cookies require HTTPS by default; for an isolated local HTTP development instance only, set `LLM_TRON_SECURE_COOKIES=0`. Back up `auth.sqlite3`, `session-secret`, the app database, and artifacts together to preserve accounts, sessions, and paired worker credentials. Paired worker credentials can be revoked in Settings when there is no queued or active work.
 
 For AMD ROCm, `deploy/compose.worker-rocm.yaml` and `worker/nvidia/Dockerfile.rocm` provide an experimental alternative. Set `LLM_TRON_RENDER_GID` and `LLM_TRON_VIDEO_GID` to the host device group IDs, and ensure the GPU, kernel driver, and ROCm image are compatible. This path has not been tested on an AMD GPU.
 

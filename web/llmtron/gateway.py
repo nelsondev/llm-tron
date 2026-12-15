@@ -21,7 +21,7 @@ from sqlalchemy.exc import IntegrityError
 
 from .app import handler_for
 from .store import database
-from . import jobs, tasks, sweeps
+from . import jobs, tasks, sweeps, worker_auth
 from http.server import ThreadingHTTPServer
 
 
@@ -285,6 +285,50 @@ def create_gateway(data_dir, core_address):
                 if upstream.getheader(key): response.headers[key]=upstream.getheader(key)
             return response
         finally: conn.close()
+
+    @app.post('/api/v1/settings/worker-pairing')
+    @limiter.limit('10 per minute')
+    def create_worker_pairing():
+        if not admin(): return jsonify(error='Administrator access required'), 403
+        with database(root / 'llm-tron.sqlite3') as conn:
+            code, expires = worker_auth.create_pairing(conn)
+        return jsonify(code=code, expires_at=expires), 201
+
+    @app.get('/api/v1/settings/worker-credentials')
+    def list_worker_credentials():
+        if not admin(): return jsonify(error='Administrator access required'), 403
+        with database(root / 'llm-tron.sqlite3') as conn:
+            worker_auth.install(conn)
+            rows = conn.execute('SELECT substr(token_hash,1,16) AS id, created_at FROM worker_credentials WHERE revoked_at IS NULL ORDER BY created_at DESC').fetchall()
+        return jsonify(credentials=[dict(row) for row in rows])
+
+    @app.delete('/api/v1/settings/worker-credentials/<credential_id>')
+    def revoke_worker_credential(credential_id):
+        if not admin(): return jsonify(error='Administrator access required'), 403
+        if not re.fullmatch(r'[0-9a-f]{16}', credential_id): return jsonify(error='Invalid credential'), 400
+        with database(root / 'llm-tron.sqlite3') as conn:
+            worker_auth.install(conn); jobs.install(conn); tasks.install(conn); conn.commit()
+            conn.execute('BEGIN IMMEDIATE')
+            if conn.execute("SELECT 1 FROM runs WHERE status IN ('queued','preparing','running','cancelling') LIMIT 1").fetchone() or conn.execute("SELECT 1 FROM worker_tasks WHERE state IN ('queued','running','cancelling') LIMIT 1").fetchone():
+                return jsonify(error='Wait until queued and active work finishes before revoking a worker credential'), 409
+            rows = conn.execute('SELECT token_hash FROM worker_credentials WHERE substr(token_hash,1,16)=? AND revoked_at IS NULL', (credential_id,)).fetchall()
+            if len(rows) != 1: return jsonify(error='Credential not found'), 404
+            conn.execute('UPDATE worker_credentials SET revoked_at=unixepoch() WHERE token_hash=?', (rows[0]['token_hash'],))
+        return jsonify(ok=True)
+
+    @app.post('/api/v1/worker/pair')
+    @csrf.exempt
+    @limiter.limit('10 per minute')
+    def pair_worker():
+        data = request.get_json(silent=True)
+        code = data.get('code') if isinstance(data, dict) else None
+        try:
+            with database(root / 'llm-tron.sqlite3') as conn:
+                token = worker_auth.redeem_pairing(conn, code)
+        except worker_auth.WorkerOnline:
+            return jsonify(error='An existing worker is online. Stop it and wait until it is offline before pairing another.'), 409
+        if token is None: return jsonify(error='Pairing code is invalid, expired, or already used'), 403
+        return jsonify(token=token), 201
 
     @app.route('/api/v1/worker/<path:subpath>', methods=['GET','POST','PUT','DELETE'])
     @csrf.exempt
