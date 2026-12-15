@@ -121,36 +121,6 @@ def train(job_path, output_dir):
             if index % 10 == 0 or index == len(encoded['valid']):
                 print(json.dumps({'event':'validation_progress','completed':index,'total':len(encoded['valid'])}), flush=True)
     model.save_pretrained(output / 'adapter', safe_serialization=True)
-    if job.get('evaluate_recipe'):
-        model.gradient_checkpointing_disable()
-        model.config.use_cache = True
-        from recipe_metrics import score_prediction, aggregate
-        sample_count = job.get('evaluation_samples', 8)
-        if type(sample_count) is not int or not 1 <= sample_count <= 100:
-            raise ValueError('Evaluation sample count must be between 1 and 100')
-        validation = [row for row in rows if row['split'] == 'valid']
-        selected = random.Random(seed).sample(validation, min(sample_count, len(validation)))
-        comparisons = []
-        for index, row in enumerate(selected, 1):
-            example = row['example']
-            messages = ([{'role': 'system', 'content': system_prompt}] if system_prompt else []) + [{'role': 'user', 'content': example['input']}]
-            ids = tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True, return_tensors='pt').to(device)
-            outputs = {}
-            for which in ('base', 'adapter'):
-                from contextlib import nullcontext
-                with torch.inference_mode(), (model.disable_adapter() if which == 'base' else nullcontext()):
-                    generated = model.generate(ids, attention_mask=torch.ones_like(ids), max_new_tokens=512, do_sample=False, pad_token_id=tokenizer.eos_token_id)
-                tail = generated[0, ids.shape[-1]:]
-                text = tokenizer.decode(tail, skip_special_tokens=True)
-                outputs[which] = {'output': text, 'generation_limit_reached': len(tail) >= 512 and int(tail[-1]) != tokenizer.eos_token_id, 'metrics': score_prediction(example['output'], text)}
-            comparisons.append({'example_id': example['id'], 'input': example['input'], 'reference': example['output'], **outputs})
-            print(json.dumps({'event':'evaluation_progress','completed':index,'total':len(selected)}), flush=True)
-        evaluation = {'split':'model-labeled validation; not independent human ground truth', 'seed':seed,
-                      'base':aggregate([x['base']['metrics'] for x in comparisons]),
-                      'adapter':aggregate([x['adapter']['metrics'] for x in comparisons]), 'examples':comparisons}
-        tmp = output / 'evaluation.json.tmp'
-        tmp.write_text(json.dumps(evaluation, ensure_ascii=False))
-        os.replace(tmp, output / 'evaluation.json')
     manifest_tmp = output / 'manifest.json.tmp'
     manifest_tmp.write_text(json.dumps({'model': model_id, 'model_revision': revision, 'tokenizer_revision': revision, 'max_seq_length': max_tokens, 'system_prompt_sha256': __import__('hashlib').sha256(system_prompt.encode()).hexdigest(), 'steps': steps, 'lora_rank':rank, 'learning_rate':rate, 'validation_loss': sum(losses) / len(losses), 'seed': seed, 'torch': torch.__version__, 'transformers': importlib.metadata.version('transformers'), 'peft': importlib.metadata.version('peft')}, indent=2))
     os.replace(manifest_tmp, output / 'manifest.json')

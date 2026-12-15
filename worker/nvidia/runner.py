@@ -32,7 +32,7 @@ def post(path, value):
 def heartbeat():
     from device import gpu_cards
     backend, cards = gpu_cards()
-    post('/api/v1/worker/heartbeat', {'name': NAME, 'details': {'gpus': cards, 'backend': backend, 'training_supported': bool(cards), 'capabilities':['yumtron_recipe_v2','recipe_config_v3','inference_tasks_v1','dynamic_model_v1'], 'max_seq_length':3072}})
+    post('/api/v1/worker/heartbeat', {'name': NAME, 'details': {'gpus': cards, 'backend': backend, 'training_supported': bool(cards), 'capabilities':['inference_tasks_v1','dynamic_model_v1'], 'max_seq_length':3072}})
     return cards
 
 
@@ -110,7 +110,7 @@ def execute(job):
     job_dir = WORK / 'runs' / str(attempt)
     job_dir.mkdir(parents=True, exist_ok=False)
     job_file = job_dir / 'job.json'
-    job_file.write_text(json.dumps({'model': job['run']['base_model'], 'revision': job.get('model_revision') or '12fd25f77366fa6b3b4b768ec3050bf629380bac', 'dataset': job['dataset'], 'system_prompt': job.get('system_prompt', ''), 'max_seq_length': job.get('max_seq_length', 512), 'evaluate_recipe': job.get('evaluate_recipe', False), 'evaluation_samples': job.get('evaluation_samples', 8), 'settings': job.get('settings', {})}))
+    job_file.write_text(json.dumps({'model': job['run']['base_model'], 'revision': job.get('model_revision') or '12fd25f77366fa6b3b4b768ec3050bf629380bac', 'dataset': job['dataset'], 'system_prompt': job.get('system_prompt', ''), 'max_seq_length': job.get('max_seq_length', 512), 'evaluation_samples': job.get('evaluation_samples', 8), 'settings': job.get('settings', {})}))
     job_file.chmod(0o600)
     report(attempt, lease, 'update', state='running')
     process = subprocess.Popen([sys.executable, str(WORKER_DIR / 'train.py'), str(job_file), str(job_dir / 'output')], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, start_new_session=True)
@@ -193,7 +193,7 @@ def main():
                 print('Waiting for at least 2 GiB of free GPU memory', flush=True)
                 time.sleep(30)
                 continue
-            job = post('/api/v1/worker/jobs/claim', {'capabilities':['yumtron_recipe_v2','recipe_config_v3','dynamic_model_v1']})['job']
+            job = post('/api/v1/worker/jobs/claim', {'capabilities':['dynamic_model_v1']})['job']
             if job:
                 execute(job)
             else:

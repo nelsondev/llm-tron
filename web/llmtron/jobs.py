@@ -5,7 +5,7 @@ The control API is responsible for authenticating callers before using them.
 import json
 import secrets
 from .store import digest
-from .yumtron import cross_split_warnings, validate_human_label
+from .validation import cross_split_warnings, validate_label
 
 
 class JobConflict(ValueError):
@@ -45,7 +45,7 @@ def queue_run(db, project_id, run_id):
                 raise ValueError('Reserved examples cannot enter this training snapshot')
             item = json.loads(record['snapshot'])
             if source_context['split_policy'] == 'preserve':
-                validate_human_label(item['input'], json.loads(item['output']), json.loads(source_context['output_schema']))
+                validate_label(json.loads(item['output']), json.loads(source_context['output_schema']))
             elif not item['output'].strip():
                 raise ValueError('Every training target must be nonempty')
             item['original_split'] = record['split']
@@ -82,7 +82,8 @@ def claim_next(db, worker_capabilities=None):
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='worker_tasks'").fetchone() and db.execute("SELECT 1 FROM worker_tasks WHERE state IN ('running','cancelling')").fetchone():
         return None
     capabilities = worker_capabilities or []
-    run = next((row for row in db.execute("SELECT * FROM runs WHERE status='queued' ORDER BY id") if (json.loads(row['config']).get('worker_capability') in capabilities if json.loads(row['config']).get('worker_capability') else not json.loads(row['config']).get('evaluate_recipe') or 'yumtron_recipe_v2' in capabilities)), None)
+    run = next((row for row in db.execute("SELECT * FROM runs WHERE status='queued' ORDER BY id")
+                if json.loads(row['config']).get('worker_capability') != 'dynamic_model_v1' or 'dynamic_model_v1' in capabilities), None)
     if not run:
         return None
     token = secrets.token_urlsafe(32)
@@ -91,7 +92,7 @@ def claim_next(db, worker_capabilities=None):
     rows = db.execute("SELECT split,snapshot FROM version_examples WHERE version_id=? AND split IN ('train','valid') ORDER BY example_id", (run['version_id'],)).fetchall()
     config = json.loads(run['config'])
     return {'attempt_id': cur.lastrowid, 'lease': token, 'run': dict(run),
-            'model_revision': config.get('model_revision'), 'system_prompt': config.get('system_prompt', ''), 'max_seq_length': config.get('max_seq_length', 512), 'evaluate_recipe': config.get('evaluate_recipe', False), 'evaluation_samples': config.get('evaluation_samples', 8), 'settings': {key: config[key] for key in ('steps','lora_rank','learning_rate','seed') if key in config},
+            'model_revision': config.get('model_revision'), 'system_prompt': config.get('system_prompt', ''), 'max_seq_length': config.get('max_seq_length', 512), 'evaluation_samples': config.get('evaluation_samples', 8), 'settings': {key: config[key] for key in ('steps','lora_rank','learning_rate','seed') if key in config},
             'dataset': [{'split': row['split'], 'example': json.loads(row['snapshot'])} for row in rows]}
 
 

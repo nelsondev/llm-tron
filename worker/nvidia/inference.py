@@ -8,7 +8,6 @@ def main(job_path, result_path):
     from device import device_name, peak_memory
     from transformers import AutoTokenizer, AutoModelForCausalLM
     from peft import PeftModel
-    from recipe_metrics import aggregate, score_prediction
     job=json.loads(Path(job_path).read_text()); p=job['payload']; kind=job['kind']
     device=device_name()
     tokenizer=AutoTokenizer.from_pretrained(p['model'],revision=p['revision'],trust_remote_code=False)
@@ -29,10 +28,10 @@ def main(job_path, result_path):
     elif kind=='evaluation':
         examples=[]
         for index,item in enumerate(p['examples'],1):
-            value=generate(item['input']); metrics=score_prediction(item['output'],value['output']) if p.get('recipe_metrics') else {'exact_match':value['output'].strip()==item['output'].strip()}; value.update(example_id=item['id'],input=item['input'],reference=item['output'],metrics=metrics); examples.append(value)
+            value=generate(item['input']); metrics={'exact_match':value['output'].strip()==item['output'].strip()}; value.update(example_id=item['id'],input=item['input'],reference=item['output'],metrics=metrics); examples.append(value)
             print('LLM_TRON_PROGRESS '+json.dumps({'completed':index,'total':len(p['examples'])}),flush=True)
-        summary=aggregate([v['metrics'] for v in examples]) if p.get('recipe_metrics') else {'examples':len(examples),'exact_match':sum(v['metrics']['exact_match'] for v in examples)}
-        result={'split':'validation; labels may be model-generated','version_id':p['version_id'],'aggregate':summary,'examples':examples}
+        summary={'examples':len(examples),'exact_match':sum(v['metrics']['exact_match'] for v in examples)}
+        result={'split':'validation','version_id':p['version_id'],'aggregate':summary,'examples':examples}
     else: raise ValueError('Unknown task')
     Path(result_path).write_text(json.dumps(result,ensure_ascii=False))
 

@@ -16,7 +16,7 @@ from .store import database, require_project, project_data, example_data, import
 from . import jobs, tasks, sweeps
 from .model_search import search_models
 from .export_dataset import export_version
-from .yumtron import validate_human_label
+from .validation import validate_label
 
 ROOT = Path(__file__).resolve().parent.parent
 STATIC = Path(os.environ.get('LLM_TRON_STATIC_DIR', ROOT / 'static'))
@@ -283,7 +283,7 @@ def handler_for(db_path):
                         import random
                         rows=[json.loads(r['snapshot']) for r in db.execute("SELECT snapshot FROM version_examples WHERE version_id=? AND split='valid' ORDER BY example_id",(vid,))]
                         if not rows: raise ValueError('No validation examples in version')
-                        payload['examples']=random.Random(42).sample(rows,min(count,len(rows)));payload['version_id']=vid;payload['recipe_metrics']=bool(context and context['split_policy']=='preserve')
+                        payload['examples']=random.Random(42).sample(rows,min(count,len(rows)));payload['version_id']=vid
                     cur=db.execute('INSERT INTO worker_tasks(project_id,kind,payload) VALUES (?,?,?)',(pid,kind,canonical(payload)));db.commit()
                     return self.send_json(201,{'id':cur.lastrowid,'state':'queued'})
                 if path.startswith('/api/v1/worker/jobs'):
@@ -436,14 +436,6 @@ def handler_for(db_path):
                         run_config = json.loads(run['config'])
                         if run['base_model'] != 'HuggingFaceTB/SmolLM2-135M-Instruct' and run_config.get('worker_capability') != 'dynamic_model_v1':
                             raise ValueError('This model requires a dynamically compatible worker')
-                        context = db.execute('SELECT split_policy FROM project_context WHERE project_id=?', (project_id,)).fetchone()
-                        if context and context['split_policy'] in ('preserve', 'preserve_text'):
-                            worker = db.execute("SELECT details, (julianday('now') - julianday(last_seen))*86400 AS age FROM worker_status WHERE id=1").fetchone()
-                            if not worker or worker['age'] >= 90 or 'recipe_config_v3' not in json.loads(worker['details']).get('capabilities', []):
-                                raise ValueError('A compatible GPU worker must be online before queueing')
-                            required = json.loads(run['config']).get('worker_capability')
-                            if required and required not in json.loads(worker['details']).get('capabilities', []):
-                                raise ValueError('The NVIDIA worker must be updated before this configuration can run')
                         jobs.queue_run(db, project_id, run_id)
                     else:
                         jobs.cancel_run(db, project_id, run_id)
@@ -477,7 +469,7 @@ def handler_for(db_path):
                         info['activity'] = {'type':'training', **run_info, 'events':[e['message'] for e in reversed(events)]}
                     elif active_task:
                         info['activity'] = {'type':'task', **dict(active_task)}
-                    return self.send_json(200, {'worker': info, 'training': training_enabled, 'evaluation': bool(training_enabled and info['state'] == 'online' and ('inference_tasks_v1' in info['details'].get('capabilities', []) or info['details'].get('recipe_preset') == 'yumtron_recipe_v2')), 'export': False, 'dataset_export': True, 'vision_training': False})
+                    return self.send_json(200, {'worker': info, 'training': training_enabled, 'evaluation': bool(training_enabled and info['state'] == 'online' and 'inference_tasks_v1' in info['details'].get('capabilities', [])), 'export': False, 'dataset_export': True, 'vision_training': False})
                 group_match = re.fullmatch(r'/api/v1/project-groups(?:/(\d+))?', path)
                 if group_match:
                     gid = group_match.group(1)
@@ -576,7 +568,7 @@ def handler_for(db_path):
                             raise LookupError('Held-out example not found')
                         if row['human_output'] is not None:
                             raise ValueError('This independent label is already saved and cannot be overwritten')
-                        result = validate_human_label(row['input'], data.get('output'), json.loads(context['output_schema']))
+                        result = validate_label(data.get('output'), json.loads(context['output_schema']))
                         changed = db.execute('UPDATE heldout_examples SET human_output=?, reviewer=?, reviewed_at=CURRENT_TIMESTAMP WHERE id=? AND human_output IS NULL', (canonical(result), reviewer.strip(), item_id))
                         if not changed.rowcount:
                             raise ValueError('This independent label was already saved')
@@ -740,39 +732,17 @@ def handler_for(db_path):
                             selected_prompt = db.execute('SELECT * FROM project_prompts WHERE id=? AND project_id=?', (prompt_id, pid)).fetchone()
                             if not selected_prompt:
                                 raise ValueError('System prompt not found in this project')
-                        if context and context['split_policy'] in ('preserve', 'preserve_text'):
-                            prompt = selected_prompt['content'] if selected_prompt else context['system_prompt']
-                            samples = config.get('evaluation_samples', 8)
-                            if type(samples) is not int or samples not in (8, 25, 100):
-                                raise ValueError('Select 8, 25, or 100 validation examples')
-                            steps = config.get('steps', 10)
-                            rank = config.get('lora_rank', 8)
-                            learning_rate = config.get('learning_rate', 0.0001)
-                            sequence = config.get('max_seq_length', 3072)
-                            seed = config.get('seed', 42)
-                            if type(steps) is not int or not 1 <= steps <= 10000 or type(rank) is not int or rank not in (2, 4, 8) or type(sequence) is not int or sequence not in (512, 1024, 2048, 3072) or type(seed) is not int or not 0 <= seed <= 2**31-1:
-                                raise ValueError('Invalid training steps, LoRA rank, sequence length or seed')
-                            if type(learning_rate) not in (int, float) or not 0.000001 <= learning_rate <= 0.001:
-                                raise ValueError('Learning rate must be between 0.000001 and 0.001')
-                            config = {'model_revision':'12fd25f77366fa6b3b4b768ec3050bf629380bac', 'system_prompt':prompt, 'prompt_id': prompt_id, 'prompt_name': selected_prompt['name'] if selected_prompt else 'Imported original', 'prompt_format':'system + user + assistant; assistant-only loss', 'prompt_sha256':hashlib.sha256(prompt.encode()).hexdigest(), 'dataset_sha256':version['sha256'], 'max_seq_length':3072, 'evaluate_recipe':True, 'evaluation_samples':samples, 'steps':10, 'batch_size':1, 'gradient_checkpointing':True, 'lora_rank':8, 'lora_alpha':16, 'lora_dropout':0.05, 'learning_rate':0.0001, 'seed':42, 'precision':'float16', 'max_new_tokens':512, 'worker':'compatible GPU worker', 'trainer':'PyTorch / PEFT LoRA'}
-                            config.update(steps=steps, lora_rank=rank, lora_alpha=2*rank, learning_rate=learning_rate, max_seq_length=sequence, seed=seed, worker_capability='recipe_config_v3')
-                            if context['split_policy'] == 'preserve_text':
-                                config['evaluate_recipe'] = False
-                        else:
-                            steps = config.get('steps', 10)
-                            rank = config.get('lora_rank', 8)
-                            rate = config.get('learning_rate', 0.0001)
-                            sequence = config.get('max_seq_length', 512)
-                            seed = config.get('seed', 42)
-                            if type(steps) is not int or not 1 <= steps <= 10000 or type(rank) is not int or rank not in (2, 4, 8) or type(sequence) is not int or sequence not in (512, 1024, 2048, 3072) or type(seed) is not int or not 0 <= seed <= 2**31-1:
-                                raise ValueError('Invalid training steps, LoRA rank, sequence length or seed')
-                            if type(rate) not in (int, float) or not 0.000001 <= rate <= 0.001:
-                                raise ValueError('Learning rate must be between 0.000001 and 0.001')
-                            config = {'steps':steps, 'lora_rank':rank, 'learning_rate':rate, 'max_seq_length':sequence, 'seed':seed, 'model_revision':'12fd25f77366fa6b3b4b768ec3050bf629380bac'}
-                            if sequence != 512 or steps != 10 or rank != 8 or rate != 0.0001 or seed != 42:
-                                config['worker_capability'] = 'recipe_config_v3'
-                            if selected_prompt:
-                                config.update(system_prompt=selected_prompt['content'], prompt_id=prompt_id, prompt_name=selected_prompt['name'], prompt_sha256=selected_prompt['sha256'])
+                        steps = config.get('steps', 10)
+                        rank = config.get('lora_rank', 8)
+                        rate = config.get('learning_rate', 0.0001)
+                        sequence = config.get('max_seq_length', 512)
+                        seed = config.get('seed', 42)
+                        if type(steps) is not int or not 1 <= steps <= 10000 or type(rank) is not int or rank not in (2, 4, 8) or type(sequence) is not int or sequence not in (512, 1024, 2048, 3072) or type(seed) is not int or not 0 <= seed <= 2**31-1:
+                            raise ValueError('Invalid training steps, LoRA rank, sequence length or seed')
+                        if type(rate) not in (int, float) or not 0.000001 <= rate <= 0.001:
+                            raise ValueError('Learning rate must be between 0.000001 and 0.001')
+                        prompt = selected_prompt['content'] if selected_prompt else (context['system_prompt'] if context else '')
+                        config = {'steps':steps, 'lora_rank':rank, 'lora_alpha':2*rank, 'learning_rate':rate, 'max_seq_length':sequence, 'seed':seed, 'model_revision':'12fd25f77366fa6b3b4b768ec3050bf629380bac', 'system_prompt':prompt, 'prompt_id':prompt_id, 'prompt_name':selected_prompt['name'] if selected_prompt else 'Project default', 'prompt_sha256':hashlib.sha256(prompt.encode()).hexdigest(), 'dataset_sha256':version['sha256']}
                         if source:
                             original = json.loads(source['config'])
                             for key in ('batch_size','gradient_checkpointing','lora_dropout','precision','max_new_tokens','trainer','worker','prompt_format'):

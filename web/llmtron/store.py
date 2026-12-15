@@ -200,7 +200,7 @@ def create_version(db, project_id, data):
 
 def create_preserved_version(db, project_id, data):
     """Snapshot reviewed working copies without moving source split assignments."""
-    from .yumtron import cross_split_warnings, validate_human_label
+    from .validation import cross_split_warnings, validate_label
     name = data.get('name')
     if not isinstance(name, str) or not 1 <= len(name.strip()) <= 120:
         raise ValueError('Version name must be between 1 and 120 characters')
@@ -215,9 +215,9 @@ def create_preserved_version(db, project_id, data):
                 raise ValueError(f'Example {row["id"]} has an empty target')
             continue
         try:
-            validate_human_label(row['input'], json.loads(row['output']), schema)
+            validate_label(json.loads(row['output']), schema)
         except (ValueError, TypeError, KeyError) as exc:
-            raise ValueError(f'Example {row["id"]} has an invalid recipe target: {exc}') from exc
+            raise ValueError(f'Example {row["id"]} has an invalid target: {exc}') from exc
     heldout = [dict(row) for row in db.execute('SELECT source_id,input,source_record FROM heldout_examples WHERE project_id=?', (project_id,))]
     warnings = cross_split_warnings(all_rows, heldout)
     if warnings:

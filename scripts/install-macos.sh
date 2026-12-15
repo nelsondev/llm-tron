@@ -17,7 +17,7 @@ if [[ -e "$worker_root" || -e "$plist_path" ]]; then
 fi
 script_dir="$(cd "$(dirname "$0")" && pwd)"
 mkdir -p "$worker_root" "$HOME/Library/LaunchAgents"
-cp "$script_dir"/../worker/nvidia/{runner.py,train.py,inference.py,recipe_metrics.py,device.py,diagnose.py} "$worker_root/"
+cp "$script_dir"/../worker/nvidia/{runner.py,train.py,inference.py,device.py,diagnose.py} "$worker_root/"
 python3 -m venv "$worker_root/venv"
 "$worker_root/venv/bin/python" -m pip install 'torch>=2.5,<3' 'transformers==4.48.3' 'peft==0.14.0' 'accelerate==1.3.0' safetensors
 export LLM_TRON_MAC_WORKER_DIR="$worker_root"

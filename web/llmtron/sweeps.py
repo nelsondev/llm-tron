@@ -48,7 +48,7 @@ def create(db, project_id, data):
         config = json.loads(source['config'])
         config.update(dict(zip(keys, values)))
         config['lora_alpha'] = config.get('lora_rank', 8) * 2
-        config['worker_capability'] = 'dynamic_model_v1' if source['base_model'] != 'HuggingFaceTB/SmolLM2-135M-Instruct' or config.get('worker_capability') == 'dynamic_model_v1' else 'recipe_config_v3'
+        config['worker_capability'] = 'dynamic_model_v1'
         rid = db.execute("INSERT INTO runs(project_id,version_id,name,base_model,config,status) VALUES (?,?,?,?,?,'draft')", (project_id, source['version_id'], f'{name.strip()} · {number}', source['base_model'], canonical(config))).lastrowid
         db.execute('INSERT INTO sweep_runs(sweep_id,run_id) VALUES (?,?)', (sid, rid))
     return sid

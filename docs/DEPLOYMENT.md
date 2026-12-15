@@ -32,7 +32,7 @@ docker logs llm-tron-worker
 
 Worker configuration and its credential live in `~/.config/llm-tron/` on the NVIDIA host. The Kubernetes worker credential is secret `llm-tron-worker`; rotate the worker credential at both ends together and restart the corresponding processes. Do not print or commit worker credentials. The stopped `llm-tron-heartbeat-backup` and `llm-tron-train1-backup` containers are retained for rollback.
 
-The current NVIDIA image is `llm-tron-worker:eval-workspace-1`; `llm-tron-pre-eval-workspace-backup` is the stopped previous worker container. To rebuild a worker image, copy `worker/nvidia/Dockerfile.trainer`, `train.py`, `runner.py`, `recipe_metrics.py`, `inference.py`, `device.py` and `diagnose.py` to a build directory on the NVIDIA host and run `docker build -f Dockerfile.trainer -t llm-tron-worker:TAG .` there. Before replacing the container, confirm that no LLM-Tron training or inference task is active. Preserve the existing read-only `/config` and persistent `/work` mounts, GPU access, outbound HTTPS configuration and restart policy. The Docker daemon is not exposed over the network.
+The current NVIDIA image is `llm-tron-worker:generic-1`; `llm-tron-before-generic-1` is the stopped previous worker container. To rebuild a worker image, copy `worker/nvidia/Dockerfile.trainer`, `train.py`, `runner.py`, `inference.py`, `device.py` and `diagnose.py` to a build directory on the NVIDIA host and run `docker build -f Dockerfile.trainer -t llm-tron-worker:TAG .` there. Before replacing the container, confirm that no LLM-Tron training or inference task is active. Preserve the existing read-only `/config` and persistent `/work` mounts, GPU access, outbound HTTPS configuration and restart policy. The Docker daemon is not exposed over the network.
 
 The worker reports an interrupted run after restart rather than claiming an exact resume; optimizer state and data position are not restored. Queued runs can be cancelled; running cancellation terminates the trainer and uploads any complete checkpoints. A lost worker lease is marked interrupted after five minutes when a worker next polls. Check local worker files if an interruption happened before artifact upload. For a consistent SQLite backup, stop the deployment and copy the database and artifacts from the retained PVC, then restore the deployment; preserve the original. A pod restart retains the PVC.
 
@@ -74,7 +74,7 @@ The app accepts individual artifact uploads up to 16 MiB; larger single adapter 
 
 ## Account setup and recovery
 
-The current app image is `registry.home.lab/llm-tron:simple-sidebar-1`. Inspect the live image before future changes.
+The current app image is `registry.home.lab/llm-tron:generic-core-1`. Inspect the live image before future changes.
 
 The account-enabled app uses a separate persistent `/data/auth.sqlite3` for accounts and server-side sessions and `/data/session-secret` for the Flask session secret. Back up these files together with the existing app database and artifacts. Never include their contents or credentials in logs or commits.
 

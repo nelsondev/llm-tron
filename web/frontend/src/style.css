@@ -419,3 +419,16 @@ input[type=checkbox], input[type=radio], input[type=range] { accent-color:var(--
 .sweep-slider input[type=range]::-moz-range-thumb { background:#35aeea; border-color:#a5e6ff; }
 .model-detail__label { display:block; line-height:1.25; }
 .model-detail__name { margin:4px 0 0; line-height:1.35; }
+.confirmation-body { display:flex; flex-direction:column; gap:12px; }
+.confirmation-intro { display:flex; align-items:flex-start; gap:12px; color:#d7d2dc; font-size:13px; line-height:1.55; }
+.confirmation-icon { width:20px; height:20px; flex:none; color:#f2b6a2; }
+.confirmation-label { color:#aaa3b3; font-size:12px; line-height:1.5; }
+.confirmation-name { display:flex; align-items:center; justify-content:space-between; gap:12px; width:100%; min-height:40px; padding:10px 12px; border:1px solid var(--ui-rule); background:#111018; color:#e9e5ed; text-align:left; font-size:13px; }
+.confirmation-name span { min-width:0; overflow-wrap:anywhere; }
+.confirmation-name svg { flex:none; color:#9acfe8; }
+.confirmation-name:hover { background:#292a32; }
+.confirmation-copy-status { color:#a9c7d3; font-size:11px; }
+.confirmation-input { margin-top:2px; }
+.btn-danger { display:inline-flex; align-items:center; justify-content:center; min-height:36px; padding:0 12px; border:1px solid #c16b70 !important; background:#8b343d; color:#fff; font-size:13px; font-weight:600; }
+.btn-danger:hover:not(:disabled) { background:#a4424c; }
+.btn-danger:disabled { cursor:not-allowed; opacity:.45; }

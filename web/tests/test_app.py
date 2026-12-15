@@ -332,10 +332,10 @@ class ProjectAPITest(unittest.TestCase):
             status,version=self.request('POST',f'/api/v1/projects/{pid}/versions',{'name':'v'})
             self.assertEqual(status,201)
             vid=version['id']; _,run=self.request('POST',f'/api/v1/projects/{pid}/runs',{'name':'run','base_model':'HuggingFaceTB/SmolLM2-135M-Instruct','version_id':vid,'config':{}})
-            cfg=json.loads(run['config']);self.assertFalse(cfg['evaluate_recipe']);self.assertEqual(cfg['system_prompt'],'Text only')
-            self.request('POST','/api/v1/worker/heartbeat',{'name':'gpu','details':{'recipe_preset':'yumtron_recipe_v2','capabilities':['recipe_config_v3'],'model_revision':'12fd25f77366fa6b3b4b768ec3050bf629380bac','max_seq_length':3072}},authorization='Bearer worker')
+            cfg=json.loads(run['config']);self.assertEqual(cfg['system_prompt'],'Text only')
+            self.request('POST','/api/v1/worker/heartbeat',{'name':'gpu','details':{'capabilities':['dynamic_model_v1'],'model_revision':'12fd25f77366fa6b3b4b768ec3050bf629380bac','max_seq_length':3072}},authorization='Bearer worker')
             self.assertEqual(self.request('POST',f'/api/v1/projects/{pid}/runs/{run["id"]}/queue',{})[0],200)
-            job=self.request('POST','/api/v1/worker/jobs/claim',{'capabilities':['recipe_config_v3']},authorization='Bearer worker')[1]['job']
+            job=self.request('POST','/api/v1/worker/jobs/claim',{'capabilities':['dynamic_model_v1']},authorization='Bearer worker')[1]['job']
             self.assertEqual({x['split'] for x in job['dataset']},{'train','valid'});self.assertEqual(job['dataset'][0]['example']['output'],'plain response')
 
     def test_invalid_project_does_not_create_record(self):
@@ -442,46 +442,35 @@ class ProjectAPITest(unittest.TestCase):
             self.assertEqual(capabilities['worker']['state'], 'online')
             self.assertFalse(capabilities['training'])
 
-    def test_recipe_run_captures_prompt_and_excludes_heldout(self):
+    def test_saved_prompt_and_reserved_data_are_isolated(self):
         with patch.dict(os.environ, {'LLM_TRON_WORKER_TOKEN':'worker', 'LLM_TRON_TRAINING_ENABLED':'1'}):
-            _, project=self.request('POST','/api/v1/projects',{'name':'Recipe','task_type':'text'})
-            pid=project['id']
-            schema={'properties':{'recipe_type':{'enum':['Other']},'tags':{'items':{'enum':[]}},'ingredients':{'items':{'properties':{'group':{'enum':['Fruits']}}}}}}
-            target={'recipe_type':'Other','tags':[],'ingredients':[{'index':0,'group':'Fruits'}]}
+            _, project=self.request('POST','/api/v1/projects',{'name':'Classification','task_type':'text'})
+            pid=project['id']; schema={'type':'object','required':['category'],'properties':{'category':{'enum':['A','B']}}}
             with database(Path(self.tmp.name)/'data.sqlite3') as db:
                 db.execute("INSERT INTO project_context(project_id,details,system_prompt,output_schema,training_block_reason,split_policy) VALUES (?,'{}','full system',?,'','preserve')",(pid,canonical(schema)))
                 vid=db.execute("INSERT INTO versions(project_id,name,seed,sha256) VALUES (?,'v','seed','hash')",(pid,)).lastrowid
                 for i,split in enumerate(('train','valid'),1):
-                    item={'id':i,'input':canonical({'name':str(i),'ingredients':[{'name':str(i)}]}),'output':canonical(target)}
+                    item={'id':i,'input':f'input {i}','output':canonical({'category':'A'})}
                     db.execute('INSERT INTO version_examples(version_id,example_id,split,snapshot) VALUES (?,?,?,?)',(vid,i,split,canonical(item)))
-                db.execute("INSERT INTO heldout_examples(project_id,source_id,input,source_record) VALUES (?,'heldout',?,'{}')",(pid,canonical({'name':'heldout','ingredients':[{'name':'heldout'}]})))
+                db.execute("INSERT INTO heldout_examples(project_id,source_id,input,source_record) VALUES (?,'heldout','reserved','{}')",(pid,))
             base=f'/api/v1/projects/{pid}'
-            _, run=self.request('POST',base+'/runs',{'name':'run','base_model':'HuggingFaceTB/SmolLM2-135M-Instruct','version_id':vid,'config':{'evaluation_samples':25}})
-            config=json.loads(run['config'])
-            self.assertEqual(config['system_prompt'],'full system')
-            self.assertEqual(config['max_seq_length'],3072)
-            self.assertEqual(config['evaluation_samples'],25)
-            queue=base+'/runs/'+str(run['id'])+'/queue'
-            self.assertEqual(self.request('POST',queue,{},admin='admin')[0],400)
-            self.request('POST','/api/v1/worker/heartbeat',{'name':'gpu','details':{'recipe_preset':'yumtron_recipe_v2','capabilities':['recipe_config_v3'],'model_revision':'12fd25f77366fa6b3b4b768ec3050bf629380bac','max_seq_length':3072}},authorization='Bearer worker')
-            self.assertEqual(self.request('POST',queue,{},admin='admin')[0],200)
-            self.assertIsNone(self.request('POST','/api/v1/worker/jobs/claim',{},authorization='Bearer worker')[1]['job'])
-            job=self.request('POST','/api/v1/worker/jobs/claim',{'capabilities':['yumtron_recipe_v2','recipe_config_v3']},authorization='Bearer worker')[1]['job']
-            self.assertEqual(job['system_prompt'],'full system')
-            self.assertEqual(job['max_seq_length'],3072)
-            self.assertEqual(job['evaluation_samples'],25)
+            _, run=self.request('POST',base+'/runs',{'name':'run','base_model':'HuggingFaceTB/SmolLM2-135M-Instruct','version_id':vid,'config':{'max_seq_length':2048}})
+            config=json.loads(run['config']); self.assertEqual(config['system_prompt'],'full system'); self.assertEqual(config['max_seq_length'],2048)
+            self.assertEqual(self.request('POST',base+'/runs/'+str(run['id'])+'/queue',{})[0],200)
+            job=self.request('POST','/api/v1/worker/jobs/claim',{'capabilities':['dynamic_model_v1']},authorization='Bearer worker')[1]['job']
+            self.assertEqual(job['system_prompt'],'full system'); self.assertEqual(job['max_seq_length'],2048)
             self.assertNotIn('test',{item['split'] for item in job['dataset']})
 
     def test_heldout_review_requires_attestation_and_cannot_overwrite(self):
         _, project = self.request('POST', '/api/v1/projects', {'name': 'Review', 'task_type': 'text'})
         pid = project['id']
-        schema={'properties':{'recipe_type':{'enum':['Other']},'tags':{'items':{'enum':['Sweet']}},'ingredients':{'items':{'properties':{'group':{'enum':['Fruits']}}}}}}
-        recipe={'name':'Apple','ingredients':[{'name':'apple'}]}
+        schema={'type':'object','required':['category'],'properties':{'category':{'enum':['A','B']}}}
+        record={'text':'example'}
         with database(Path(self.tmp.name) / 'data.sqlite3') as db:
             db.execute("INSERT INTO project_context(project_id,details,system_prompt,output_schema) VALUES (?,'{}','prompt',?)", (pid,canonical(schema)))
-            hid=db.execute("INSERT INTO heldout_examples(project_id,source_id,input,source_record) VALUES (?,'test',?,'{}')", (pid,canonical(recipe))).lastrowid
+            hid=db.execute("INSERT INTO heldout_examples(project_id,source_id,input,source_record) VALUES (?,'test',?,'{}')", (pid,canonical(record))).lastrowid
         path=f'/api/v1/projects/{pid}/heldout/{hid}'
-        label={'recipe_type':'Other','tags':['Sweet'],'ingredients':[{'index':0,'group':'Fruits'}]}
+        label={'category':'A'}
         self.assertEqual(self.request('PUT',path,{'reviewer':'reviewer','output':label})[0],400)
         self.assertEqual(self.request('PUT',path,{'reviewer':'reviewer','output':label,'independent':True})[0],200)
         self.assertEqual(self.request('PUT',path,{'reviewer':'other','output':label,'independent':True})[0],400)

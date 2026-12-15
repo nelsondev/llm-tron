@@ -1,0 +1,87 @@
+name: Publish containers
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and publish web and NVIDIA worker
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Require a version tag
+        if: github.ref_type != 'tag' || !startsWith(github.ref_name, 'v')
+        run: |
+          echo 'Run this workflow from a v-prefixed tag.' >&2
+          exit 1
+      - uses: actions/checkout@v4
+      - name: Prepare image names
+        id: names
+        env:
+          REPOSITORY: ${{ github.repository }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          repository="${REPOSITORY,,}"
+          echo "web=ghcr.io/${repository}/web:${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "worker=ghcr.io/${repository}/worker-nvidia:${VERSION}" >> "$GITHUB_OUTPUT"
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build web image
+        env:
+          IMAGE: ${{ steps.names.outputs.web }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+        run: docker build --label "org.opencontainers.image.source=$SOURCE" -f web/Dockerfile -t "$IMAGE" .
+      - name: Build NVIDIA worker image
+        env:
+          IMAGE: ${{ steps.names.outputs.worker }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+        run: docker build --label "org.opencontainers.image.source=$SOURCE" -f worker/nvidia/Dockerfile.trainer -t "$IMAGE" worker/nvidia
+      - name: Publish images to GitHub Container Registry
+        env:
+          WEB_IMAGE: ${{ steps.names.outputs.web }}
+          WORKER_IMAGE: ${{ steps.names.outputs.worker }}
+        run: |
+          docker push "$WEB_IMAGE"
+          docker push "$WORKER_IMAGE"
+      - name: Package image archives
+        env:
+          WEB_IMAGE: ${{ steps.names.outputs.web }}
+          WORKER_IMAGE: ${{ steps.names.outputs.worker }}
+        run: |
+          set -o pipefail
+          mkdir -p release
+          docker save "$WEB_IMAGE" | gzip -1 > release/llm-tron-web.tar.gz
+          docker save "$WORKER_IMAGE" | gzip -1 | split -b 1800m -d -a 3 - release/llm-tron-worker-nvidia.tar.gz.part
+          printf '%s\n' 'Restore the worker archive: cat llm-tron-worker-nvidia.tar.gz.part* | gunzip | docker load' 'Restore the web archive: gunzip -c llm-tron-web.tar.gz | docker load' > release/README.txt
+          (cd release && sha256sum llm-tron-web.tar.gz llm-tron-worker-nvidia.tar.gz.part* > SHA256SUMS)
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: container-archives
+          path: release/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          if ! gh release view "$VERSION" >/dev/null 2>&1; then
+            gh release create "$VERSION" --verify-tag --generate-notes
+          fi
+          gh release upload "$VERSION" release/* --clobber
