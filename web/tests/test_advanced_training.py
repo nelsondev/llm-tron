@@ -1,5 +1,6 @@
 import contextlib
 import importlib.util
+import importlib.metadata
 import io
 import json
 import sys
@@ -11,8 +12,11 @@ from unittest.mock import patch
 
 try:
     import torch
-except ImportError:
-    raise unittest.SkipTest('PyTorch is not installed in the web runtime')
+    import safetensors
+    importlib.metadata.version('transformers')
+    importlib.metadata.version('peft')
+except (ImportError, importlib.metadata.PackageNotFoundError):
+    raise unittest.SkipTest('Worker training dependencies are not installed in this runtime')
 
 WORKER = Path(__file__).resolve().parents[2]/'worker/nvidia'
 sys.path.insert(0,str(WORKER))

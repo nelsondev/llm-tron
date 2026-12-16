@@ -14,7 +14,7 @@ from urllib.error import URLError
 
 from .training_options import advanced_options
 from .store import database, require_project, project_data, example_data, import_examples, create_version, canonical
-from . import jobs, tasks, optimization, worker_auth, activity_progress
+from . import jobs, tasks, optimization, worker_auth, activity_progress, storage_cleanup
 from .model_search import search_models
 from .export_dataset import export_version
 from .validation import validate_label
@@ -212,7 +212,7 @@ def handler_for(db_path):
                             mid=existing['id'];db.execute("UPDATE model_catalog SET status='pending',detail='',deleted_at=NULL WHERE id=?",(mid,))
                         else:
                             cur=db.execute('INSERT INTO model_catalog(model,revision) VALUES (?,?)',(model,revision));mid=cur.lastrowid
-                        db.execute("INSERT INTO worker_tasks(kind,payload) VALUES ('model_check',?)",(canonical({'model':model,'revision':revision,'catalog_id':mid}),)); db.commit()
+                        db.execute("INSERT INTO worker_tasks(id,kind,payload) VALUES (?,'model_check',?)",(tasks.next_task_id(db),canonical({'model':model,'revision':revision,'catalog_id':mid}),)); db.commit()
                         return self.send_json(201,dict(db.execute('SELECT * FROM model_catalog WHERE id=?',(mid,)).fetchone()))
                     match = re.fullmatch(r'/api/v1/projects/(\d+)/tasks(?:/(\d+)(/(?:cancel|rerun))?)?',path); pid=int(match.group(1)); tid=match.group(2); cancel=match.group(3); require_project(db,pid)
                     if tid and method=='POST' and cancel == '/rerun':
@@ -221,7 +221,7 @@ def handler_for(db_path):
                         if original['kind'] != 'evaluation' or original['state'] not in ('completed','failed','interrupted','cancelled'):
                             raise ValueError('Only finished evaluations can be run again')
                         self.read_json()
-                        cur=db.execute("INSERT INTO worker_tasks(project_id,kind,payload) VALUES (?,'evaluation',?)",(pid,original['payload']))
+                        cur=db.execute("INSERT INTO worker_tasks(id,project_id,kind,payload) VALUES (?,?,'evaluation',?)",(tasks.next_task_id(db),pid,original['payload']))
                         db.commit(); return self.send_json(201,{'id':cur.lastrowid,'state':'queued'})
                     if tid and (method=='DELETE' or (method=='POST' and cancel)):
                         db.commit();db.execute('BEGIN IMMEDIATE')
@@ -229,7 +229,10 @@ def handler_for(db_path):
                         if not row: raise LookupError('Evaluation not found')
                         if method=='DELETE':
                             if row['state'] in ('queued','running','cancelling'): raise ValueError('Cancel this task and wait for it to stop before removing it')
-                            db.execute('UPDATE worker_tasks SET deleted_at=CURRENT_TIMESTAMP WHERE id=?',(tid,))
+                            storage_cleanup.install(db)
+                            db.execute('UPDATE task_counter SET value=MAX(value,?) WHERE id=1',(int(tid),))
+                            db.execute('INSERT OR IGNORE INTO task_cleanup_queue(task_id) VALUES (?)',(int(tid),))
+                            db.execute('DELETE FROM worker_tasks WHERE id=?',(tid,))
                         elif row['state']=='queued': db.execute("UPDATE worker_tasks SET state='cancelled',updated_at=CURRENT_TIMESTAMP WHERE id=?",(tid,))
                         elif row['state']=='running': db.execute("UPDATE worker_tasks SET state='cancelling',updated_at=CURRENT_TIMESTAMP WHERE id=?",(tid,))
                         else: raise ValueError('Task cannot be cancelled in its current state')
@@ -284,7 +287,7 @@ def handler_for(db_path):
                         rows=[json.loads(r['snapshot']) for r in db.execute("SELECT snapshot FROM version_examples WHERE version_id=? AND split='valid' ORDER BY example_id",(vid,))]
                         if not rows: raise ValueError('No validation examples in version')
                         payload['examples']=random.Random(42).sample(rows,min(count,len(rows)));payload['version_id']=vid
-                    cur=db.execute('INSERT INTO worker_tasks(project_id,kind,payload) VALUES (?,?,?)',(pid,kind,canonical(payload)));db.commit()
+                    cur=db.execute('INSERT INTO worker_tasks(id,project_id,kind,payload) VALUES (?,?,?,?)',(tasks.next_task_id(db),pid,kind,canonical(payload)));db.commit()
                     return self.send_json(201,{'id':cur.lastrowid,'state':'queued'})
                 if path.startswith('/api/v1/worker/jobs'):
                     if not worker_auth.authorized(db, self.headers.get('Authorization', '')):
@@ -428,8 +431,12 @@ def handler_for(db_path):
                         group = optimization.details(db, pid, sid)
                         if group['study']['state'] == 'running' or any(t['status'] in ('queued','preparing','running','cancelling') for t in group['trials']):
                             raise ValueError('Cancel the study and wait for its trial to stop before removing it')
-                        db.execute('UPDATE runs SET deleted_at=COALESCE(deleted_at,CURRENT_TIMESTAMP) WHERE project_id=? AND id IN (SELECT run_id FROM optimization_trials WHERE study_id=?)', (pid,sid))
-                        db.execute('UPDATE optimization_studies SET deleted_at=CURRENT_TIMESTAMP WHERE id=?', (sid,)); db.commit()
+                        jobs.install(db); tasks.install(db)
+                        run_ids=[t['id'] for t in group['trials']] + [group['study']['source_run_id']]
+                        db.execute('DELETE FROM optimization_trials WHERE study_id=?',(sid,))
+                        db.execute('DELETE FROM optimization_studies WHERE id=?',(sid,))
+                        storage_cleanup.remove_runs(db,run_ids)
+                        db.commit(); storage_cleanup.clean_web(db,Path(db_path).parent); db.commit()
                         return self.send_json(200, {'ok': True})
                     raise LookupError('Not found')
                 match_action = re.fullmatch(r'/api/v1/projects/(\d+)/runs/(\d+)/(queue|cancel|rerun)', path)
@@ -446,9 +453,9 @@ def handler_for(db_path):
                         if not old: raise LookupError('Run not found')
                         if old['status'] not in ('completed','failed','interrupted','cancelled'):
                             raise ValueError('Only finished runs can be run again')
-                        if old['base_model'] != 'HuggingFaceTB/SmolLM2-135M-Instruct' and json.loads(old['config']).get('worker_capability') not in ('dynamic_model_v1','advanced_training_v1','auto_training_v1'):
+                        if old['base_model'] != 'HuggingFaceTB/SmolLM2-135M-Instruct' and json.loads(old['config']).get('worker_capability') not in ('dynamic_model_v1','advanced_training_v1','auto_training_v1','auto_sequence_v1','attention_backend_v1','adapter_regularization_v1'):
                             raise ValueError('This model requires a dynamically compatible worker')
-                        cur = db.execute("INSERT INTO runs(project_id,version_id,name,base_model,config,status) VALUES (?,?,?,?,?,'draft')", (project_id,old['version_id'],(old['name'][:112] + ' · retry'),old['base_model'],old['config']))
+                        cur = db.execute("INSERT INTO runs(id,project_id,version_id,name,base_model,config,status) VALUES (?,?,?,?,?,?,'draft')", (jobs.next_run_id(db),project_id,old['version_id'],(old['name'][:112] + ' · retry'),old['base_model'],old['config']))
                         jobs.queue_run(db,project_id,cur.lastrowid)
                         db.commit()
                         return self.send_json(201, {'ok':True, 'run_id':cur.lastrowid})
@@ -457,13 +464,24 @@ def handler_for(db_path):
                         if run is None:
                             raise LookupError('Run not found')
                         run_config = json.loads(run['config'])
-                        if run['base_model'] != 'HuggingFaceTB/SmolLM2-135M-Instruct' and run_config.get('worker_capability') not in ('dynamic_model_v1','advanced_training_v1','auto_training_v1'):
+                        if run['base_model'] != 'HuggingFaceTB/SmolLM2-135M-Instruct' and run_config.get('worker_capability') not in ('dynamic_model_v1','advanced_training_v1','auto_training_v1','auto_sequence_v1','attention_backend_v1','adapter_regularization_v1'):
                             raise ValueError('This model requires a dynamically compatible worker')
                         jobs.queue_run(db, project_id, run_id)
                     else:
                         jobs.cancel_run(db, project_id, run_id)
                     db.commit()
                     return self.send_json(200, {'ok': True})
+                if path == '/api/v1/worker/cleanup' and method == 'POST':
+                    if not worker_auth.authorized(db, self.headers.get('Authorization', '')):
+                        return self.send_json(401, {'error':'Unauthorized'})
+                    data=self.read_json(); ids=data.get('attempts',[]); task_ids=data.get('tasks',[])
+                    if any(not isinstance(items,list) or len(items)>50 or any(type(x) is not int or x<1 for x in items) for items in (ids,task_ids)):
+                        raise ValueError('Invalid cleanup acknowledgement')
+                    jobs.install(db)
+                    db.executemany('UPDATE run_cleanup_queue SET worker_done=1 WHERE attempt_id=?',[(x,) for x in ids])
+                    db.executemany('DELETE FROM task_cleanup_queue WHERE task_id=?',[(x,) for x in task_ids])
+                    storage_cleanup.clean_web(db,Path(db_path).parent); db.commit()
+                    return self.send_json(200,{'ok':True})
                 if path == '/api/v1/worker/heartbeat' and method == 'POST':
                     if not worker_auth.authorized(db, self.headers.get('Authorization', '')):
                         return self.send_json(401, {'error': 'Unauthorized'})
@@ -475,8 +493,11 @@ def handler_for(db_path):
                     if not isinstance(details, dict) or len(canonical(details)) > 8192:
                         raise ValueError('Invalid worker details')
                     db.execute('INSERT INTO worker_status (id,name,details,last_seen) VALUES (1,?,?,CURRENT_TIMESTAMP) ON CONFLICT(id) DO UPDATE SET name=excluded.name, details=excluded.details, last_seen=CURRENT_TIMESTAMP', (name, canonical(details)))
+                    jobs.install(db); tasks.install(db); storage_cleanup.clean_web(db,Path(db_path).parent); storage_cleanup.compact_old_steps(db)
+                    pending=[r['attempt_id'] for r in db.execute('SELECT attempt_id FROM run_cleanup_queue WHERE worker_done=0 ORDER BY attempt_id LIMIT 50')]
                     db.commit()
-                    return self.send_json(200, {'ok': True})
+                    pending_tasks=[r['task_id'] for r in db.execute('SELECT task_id FROM task_cleanup_queue ORDER BY task_id LIMIT 50')]
+                    return self.send_json(200, {'ok': True, 'cleanup_attempts':pending, 'cleanup_tasks':pending_tasks})
                 if path == '/api/v1/capabilities' and method == 'GET':
                     worker = db.execute("SELECT *, (julianday('now') - julianday(last_seen)) * 86400 AS age FROM worker_status WHERE id=1").fetchone()
                     info = {'state': 'online' if worker and worker['age'] < 90 else 'offline', 'name': worker['name'] if worker else None, 'last_seen': worker['last_seen'] if worker else None, 'details': json.loads(worker['details']) if worker else {}}
@@ -762,11 +783,12 @@ def handler_for(db_path):
                     artifacts = db.execute('SELECT f.id,f.name,f.size,f.sha256 FROM job_artifacts f JOIN job_attempts a ON a.id=f.attempt_id WHERE a.run_id=? ORDER BY f.id', (item_id,)).fetchall()
                     return self.send_json(200, {'run': dict(run), 'events': [dict(row) for row in reversed(events)], 'artifacts': [dict(row) for row in artifacts]})
                 if resource == 'runs' and item_id and method == 'DELETE':
+                    jobs.install(db); tasks.install(db); optimization.install(db)
                     db.commit();db.execute('BEGIN IMMEDIATE')
                     run=db.execute('SELECT status FROM runs WHERE id=? AND project_id=? AND deleted_at IS NULL',(item_id,pid)).fetchone()
                     if not run: raise LookupError('Run not found')
-                    if run['status'] in ('queued','preparing','running','cancelling'): raise ValueError('Cancel the run and wait for it to stop before removing it')
-                    db.execute('UPDATE runs SET deleted_at=CURRENT_TIMESTAMP WHERE id=? AND project_id=?',(item_id,pid));db.commit()
+                    storage_cleanup.remove_runs(db,[item_id]); db.commit()
+                    storage_cleanup.clean_web(db,Path(db_path).parent); db.commit()
                     return self.send_json(200,{'ok':True})
                 if resource == 'runs' and not item_id:
                     if method == 'GET':
@@ -775,6 +797,7 @@ def handler_for(db_path):
                         return self.send_json(200, {'runs': [dict(r) for r in rows]})
                     if method == 'POST':
                         data = self.read_json()
+                        jobs.install(db)
                         db.commit(); db.execute('BEGIN IMMEDIATE')
                         name, model, vid = data.get('name'), data.get('base_model'), data.get('version_id')
                         if not isinstance(name, str) or not 1 <= len(name.strip()) <= 120 or not isinstance(model, str) or not 1 <= len(model.strip()) <= 300:
@@ -852,10 +875,15 @@ def handler_for(db_path):
                         limit_row = db.execute("SELECT value FROM app_settings WHERE key='max_sequence_length'").fetchone()
                         if limit_row and config.get('max_seq_length',512) > int(limit_row['value']):
                             raise ValueError('Sequence length exceeds the workspace GPU limit in settings')
+                        if advanced and advanced['attention_implementation'] != 'sdpa':
+                            config['worker_capability'] = 'attention_backend_v1'
                         optimization_data = data.get('optimization')
+                        search_space=optimization_data.get('space',{}) if isinstance(optimization_data,dict) else {}
+                        if advanced and (advanced['l1_regularization'] > 0 or advanced['l2_regularization'] > 0 or (isinstance(search_space,dict) and ('l1_regularization' in search_space or 'l2_regularization' in search_space))):
+                            config['worker_capability'] = 'adapter_regularization_v1'
                         if data.get('sweep_grid') is not None:
                             raise ValueError('Parameter sweeps are no longer supported; use Auto train')
-                        cur = db.execute('INSERT INTO runs (project_id,version_id,name,base_model,config,status) VALUES (?,?,?,?,?,?)', (pid, vid, name.strip(), model.strip(), canonical(config), 'draft'))
+                        cur = db.execute('INSERT INTO runs (id,project_id,version_id,name,base_model,config,status) VALUES (?,?,?,?,?,?,?)', (jobs.next_run_id(db), pid, vid, name.strip(), model.strip(), canonical(config), 'draft'))
                         if optimization_data is not None:
                             sid = optimization.create(db, pid, cur.lastrowid, name.strip(), optimization_data)
                             db.execute('UPDATE runs SET deleted_at=CURRENT_TIMESTAMP WHERE id=?', (cur.lastrowid,))

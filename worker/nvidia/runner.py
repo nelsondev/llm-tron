@@ -112,8 +112,60 @@ def retry_post(path, value, max_elapsed=120):
 def heartbeat():
     from device import gpu_cards
     backend, cards = gpu_cards()
-    retry_post('/api/v1/worker/heartbeat', {'name': NAME, 'details': {'gpus': cards, 'backend': backend, 'training_supported': bool(cards), 'capabilities':['inference_tasks_v1','dynamic_model_v1','advanced_training_v1','auto_training_v1','auto_sequence_v1'], 'max_seq_length':3072}})
+    response=retry_post('/api/v1/worker/heartbeat', {'name': NAME, 'details': {'gpus': cards, 'backend': backend, 'training_supported': bool(cards), 'capabilities':['inference_tasks_v1','dynamic_model_v1','advanced_training_v1','auto_training_v1','auto_sequence_v1','attention_backend_v1','adapter_regularization_v1'], 'max_seq_length':3072}})
+    cleanup_attempts(response.get('cleanup_attempts', []))
+    cleanup_tasks(response.get('cleanup_tasks', []))
     return cards
+
+
+def cleanup_attempts(ids):
+    """Remove only explicitly queued terminal attempts, acknowledging successes."""
+    if not isinstance(ids,list) or len(ids)>50:
+        return
+    root=WORK / 'runs'
+    if root.is_symlink():
+        return
+    active=None
+    if ACTIVE.exists():
+        try: active=json.loads(ACTIVE.read_text()).get('attempt_id')
+        except (OSError,ValueError,AttributeError): return
+    removed=[]
+    for attempt in ids:
+        if type(attempt) is not int or attempt<1 or attempt==active:
+            continue
+        target=root / str(attempt)
+        try:
+            if target.is_symlink(): target.unlink()
+            elif target.exists(): shutil.rmtree(target)
+        except OSError:
+            continue
+        removed.append(attempt)
+    if removed:
+        try: post('/api/v1/worker/cleanup', {'attempts':removed})
+        except (OSError, ValueError): pass  # Retry acknowledgement on a later heartbeat.
+
+
+def cleanup_tasks(ids):
+    if not isinstance(ids,list) or len(ids)>50:
+        return
+    root=WORK / 'tasks'
+    if root.is_symlink(): return
+    active=None; active_file=WORK / 'active-task.json'
+    if active_file.exists():
+        try: active=json.loads(active_file.read_text()).get('id')
+        except (OSError,ValueError,AttributeError): return
+    removed=[]
+    for task in ids:
+        if type(task) is not int or task<1 or task==active: continue
+        target=root / str(task)
+        try:
+            if target.is_symlink(): target.unlink()
+            elif target.exists(): shutil.rmtree(target)
+        except OSError: continue
+        removed.append(task)
+    if removed:
+        try: post('/api/v1/worker/cleanup', {'tasks':removed})
+        except (OSError, ValueError): pass  # Retry acknowledgement on a later heartbeat.
 
 
 def report(attempt, lease, action, **kwargs):
@@ -362,7 +414,7 @@ def main():
                 print('Waiting for at least 2 GiB of free GPU memory', flush=True)
                 time.sleep(30)
                 continue
-            job = post('/api/v1/worker/jobs/claim', {'capabilities':['dynamic_model_v1','advanced_training_v1','auto_training_v1','auto_sequence_v1']})['job']
+            job = post('/api/v1/worker/jobs/claim', {'capabilities':['dynamic_model_v1','advanced_training_v1','auto_training_v1','auto_sequence_v1','attention_backend_v1','adapter_regularization_v1']})['job']
             if job:
                 execute(job)
             else:

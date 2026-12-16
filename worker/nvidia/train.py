@@ -69,6 +69,16 @@ def choose_sequence_limit(lengths, ceiling):
     return selected
 
 
+def resolve_attention(settings, config):
+    """Preserve legacy SDPA unless the job explicitly selects a mode."""
+    selected=settings.get('attention_implementation','sdpa')
+    if selected not in ('auto','eager','sdpa'):
+        raise ValueError('Invalid attention implementation')
+    if selected == 'auto':
+        return 'eager' if getattr(config,'model_type','') == 'gemma3_text' else 'sdpa'
+    return selected
+
+
 def train(job_path, output_dir):
     import torch
     from device import device_name, peak_memory, model_dtype, memory_metrics, release_unused_cache, configure_auto_cuda_memory_limit
@@ -109,7 +119,10 @@ def train(job_path, output_dir):
         job['max_seq_length'] = selected_limit
         max_tokens = selected_limit
     config = AutoConfig.from_pretrained(model_id, revision=revision, trust_remote_code=False)
-    model = AutoModelForCausalLM.from_pretrained(model_id, revision=revision, config=config, torch_dtype=model_dtype(config, device), attn_implementation='sdpa', trust_remote_code=False)
+    attention=resolve_attention(settings,config)
+    job['attention_implementation']=attention
+    print(json.dumps({'event':'attention_implementation','implementation':attention}),flush=True)
+    model = AutoModelForCausalLM.from_pretrained(model_id, revision=revision, config=config, torch_dtype=model_dtype(config, device), attn_implementation=attention, trust_remote_code=False)
     context_limit = getattr(model.config, 'max_position_embeddings', None)
     if isinstance(context_limit, int) and max_tokens > context_limit:
         raise ValueError(f'Sequence limit {max_tokens} exceeds model context {context_limit}')
@@ -181,12 +194,27 @@ def write_manifest(output, job, settings, validation_loss, **extra):
                 'transformers':importlib.metadata.version('transformers'), 'peft':importlib.metadata.version('peft')}
     if settings.get('settings_version') == 2:
         manifest['training_settings'] = dict(settings)
+    if job.get('attention_implementation'):
+        manifest['attention_implementation'] = job['attention_implementation']
     if job.get('cuda_allocator_fraction') is not None:
         manifest['cuda_allocator_fraction'] = job['cuda_allocator_fraction']
     manifest.update(extra)
     tmp=output/'manifest.json.tmp'
     tmp.write_text(json.dumps(manifest, indent=2))
     os.replace(tmp,output/'manifest.json')
+
+
+def add_adapter_penalty(torch, model, l1, l2):
+    """Accumulate L1 and L2 gradients on trainable weights once per step."""
+    if not l1 and not l2:
+        return
+    weights=[parameter for parameter in model.parameters() if parameter.requires_grad]
+    if not weights:
+        raise ValueError('No trainable weights for adapter regularization')
+    penalty=sum((l1 * parameter.abs().sum() if l1 else 0) + (l2 * parameter.square().sum() if l2 else 0) for parameter in weights)
+    if not torch.isfinite(penalty):
+        raise RuntimeError('Adapter regularization penalty is non-finite')
+    penalty.backward()
 
 
 def train_advanced(torch, model, tokenizer, encoded, settings, device, output, job, lengths):
@@ -234,6 +262,8 @@ def train_advanced(torch, model, tokenizer, encoded, settings, device, output, j
                 weight=count/total_targets
                 (loss*weight).backward()
                 step_loss+=loss.item()*weight
+            # Apply once per optimizer step, not once per microbatch.
+            add_adapter_penalty(torch, model, settings.get('l1_regularization', 0), settings.get('l2_regularization', 0))
             return step_loss
         while True:
             optimizer.zero_grad(set_to_none=True)

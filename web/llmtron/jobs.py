@@ -24,8 +24,20 @@ def install(db):
     if 'event_key' not in {r['name'] for r in db.execute('PRAGMA table_info(job_events)')}:
         db.execute('ALTER TABLE job_events ADD COLUMN event_key TEXT')
     db.execute('CREATE UNIQUE INDEX IF NOT EXISTS job_events_idempotency ON job_events(attempt_id,event_key) WHERE event_key IS NOT NULL')
+    from . import storage_cleanup
+    storage_cleanup.install(db)
+    db.execute('CREATE TABLE IF NOT EXISTS attempt_counter (id INTEGER PRIMARY KEY CHECK(id=1), value INTEGER NOT NULL)')
+    db.execute('INSERT OR IGNORE INTO attempt_counter(id,value) SELECT 1,COALESCE(MAX(id),0) FROM job_attempts')
+    db.execute('CREATE TABLE IF NOT EXISTS run_counter (id INTEGER PRIMARY KEY CHECK(id=1), value INTEGER NOT NULL)')
+    db.execute('INSERT OR IGNORE INTO run_counter(id,value) SELECT 1,COALESCE(MAX(id),0) FROM runs')
     db.execute('CREATE INDEX IF NOT EXISTS job_events_attempt_order ON job_events(attempt_id,id)')
     db.execute("""CREATE INDEX IF NOT EXISTS job_events_validation ON job_events(attempt_id,id) WHERE kind='log' AND instr(message, '"validation_loss"') > 0""")
+
+
+def next_run_id(db):
+    """Allocate a persistent ID even after the most recent run was removed."""
+    db.execute('UPDATE run_counter SET value=MAX(value,(SELECT COALESCE(MAX(id),0) FROM runs))+1 WHERE id=1')
+    return db.execute('SELECT value FROM run_counter WHERE id=1').fetchone()[0]
 
 
 def queue_run(db, project_id, run_id):
@@ -94,12 +106,16 @@ def claim_next(db, worker_capabilities=None):
     if not run:
         return None
     token = secrets.token_urlsafe(32)
-    cur = db.execute("INSERT INTO job_attempts (run_id,lease_hash,state) VALUES (?,?,'preparing')", (run['id'], digest(token)))
+    # Never reuse an attempt ID: a disconnected worker may still have an
+    # outstanding cleanup request for a previously deleted attempt.
+    db.execute('UPDATE attempt_counter SET value=MAX(value,(SELECT COALESCE(MAX(id),0) FROM job_attempts))+1 WHERE id=1')
+    attempt_id=db.execute('SELECT value FROM attempt_counter WHERE id=1').fetchone()[0]
+    cur = db.execute("INSERT INTO job_attempts (id,run_id,lease_hash,state) VALUES (?,?,?,'preparing')", (attempt_id,run['id'], digest(token)))
     db.execute("UPDATE runs SET status='preparing' WHERE id=?", (run['id'],))
     rows = db.execute("SELECT split,snapshot FROM version_examples WHERE version_id=? AND split IN ('train','valid') ORDER BY example_id", (run['version_id'],)).fetchall()
     config = json.loads(run['config'])
     return {'attempt_id': cur.lastrowid, 'lease': token, 'run': dict(run),
-            'model_revision': config.get('model_revision'), 'system_prompt': config.get('system_prompt', ''), 'max_seq_length': config.get('max_seq_length', 512), 'evaluation_samples': config.get('evaluation_samples', 8), 'settings': {key: config[key] for key in ('steps','lora_rank','learning_rate','seed','settings_version','budget_mode','batch_size','gradient_accumulation_steps','epochs','lora_alpha','lora_dropout','weight_decay','scheduler','warmup_ratio','eval_interval','checkpoint_policy','auto_batch_size','auto_sequence_length','early_stopping_patience','early_stopping_min_delta') if key in config},
+            'model_revision': config.get('model_revision'), 'system_prompt': config.get('system_prompt', ''), 'max_seq_length': config.get('max_seq_length', 512), 'evaluation_samples': config.get('evaluation_samples', 8), 'settings': {key: config[key] for key in ('steps','lora_rank','learning_rate','seed','settings_version','budget_mode','batch_size','gradient_accumulation_steps','epochs','lora_alpha','lora_dropout','weight_decay','l1_regularization','l2_regularization','attention_implementation','scheduler','warmup_ratio','eval_interval','checkpoint_policy','auto_batch_size','auto_sequence_length','early_stopping_patience','early_stopping_min_delta') if key in config},
             'dataset': [{'split': row['split'], 'example': json.loads(row['snapshot'])} for row in rows]}
 
 

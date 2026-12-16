@@ -195,8 +195,9 @@ class ProjectAPITest(unittest.TestCase):
             visible=self.request('GET',base+'/runs')[1]['runs']
             self.assertEqual([r['id'] for r in visible],[other])
             with database(Path(self.tmp.name)/'data.sqlite3') as db:
-                self.assertIsNotNone(db.execute('SELECT deleted_at FROM runs WHERE id=?',(trial_id,)).fetchone()[0])
-                self.assertEqual(db.execute('SELECT count(*) FROM job_artifacts WHERE attempt_id=?',(job['attempt_id'],)).fetchone()[0],1)
+                self.assertIsNone(db.execute('SELECT id FROM runs WHERE id=?',(trial_id,)).fetchone())
+                self.assertEqual(db.execute('SELECT count(*) FROM job_artifacts WHERE attempt_id=?',(job['attempt_id'],)).fetchone()[0],0)
+                self.assertEqual(db.execute('SELECT count(*) FROM run_cleanup_queue WHERE attempt_id=?',(job['attempt_id'],)).fetchone()[0],1)
 
     def test_training_time_estimate_uses_completed_steps(self):
         _,project=self.request('POST','/api/v1/projects',{'name':'Timing','task_type':'text'})
@@ -254,6 +255,44 @@ class ProjectAPITest(unittest.TestCase):
             self.assertIsNone(self.request('POST',claim,{'capabilities':['advanced_training_v1']},authorization=auth)[1]['job'])
             job=self.request('POST',claim,{'capabilities':['auto_training_v1']},authorization=auth)[1]['job']
             self.assertTrue(job['settings']['auto_batch_size']);self.assertEqual(job['settings']['early_stopping_patience'],3)
+
+    def test_attention_selection_requires_capable_worker(self):
+        with patch.dict(os.environ, {'LLM_TRON_WORKER_TOKEN':'worker','LLM_TRON_TRAINING_ENABLED':'1'}):
+            _,project=self.request('POST','/api/v1/projects',{'name':'Attention','task_type':'text'})
+            base=f"/api/v1/projects/{project['id']}"
+            for n in range(10): self.request('POST',base+'/examples',{'input':f'input {n}','output':'output'})
+            _,version=self.request('POST',base+'/versions',{'name':'snapshot'})
+            payload={'name':'auto attention','base_model':'HuggingFaceTB/SmolLM2-135M-Instruct','version_id':version['id'],
+                     'config':{'settings_version':2,'attention_implementation':'auto'}}
+            status,run=self.request('POST',base+'/runs',payload)
+            self.assertEqual(status,201)
+            self.assertEqual(json.loads(run['config'])['worker_capability'],'attention_backend_v1')
+            self.assertEqual(self.request('POST',base+f"/runs/{run['id']}/queue",{})[0],200)
+            claim='/api/v1/worker/jobs/claim'; auth='Bearer worker'
+            self.assertIsNone(self.request('POST',claim,{'capabilities':['auto_sequence_v1']},authorization=auth)[1]['job'])
+            job=self.request('POST',claim,{'capabilities':['attention_backend_v1']},authorization=auth)[1]['job']
+            self.assertEqual(job['settings']['attention_implementation'],'auto')
+
+    def test_l1_study_requires_updated_worker(self):
+        with patch.dict(os.environ, {'LLM_TRON_WORKER_TOKEN':'worker','LLM_TRON_TRAINING_ENABLED':'1'}):
+            _,project=self.request('POST','/api/v1/projects',{'name':'L1','task_type':'text'})
+            base=f"/api/v1/projects/{project['id']}"
+            for n in range(10): self.request('POST',base+'/examples',{'input':f'input {n}','output':'output'})
+            _,version=self.request('POST',base+'/versions',{'name':'snapshot'})
+            config={'settings_version':2,'steps':10,'lora_rank':8,'learning_rate':.0001,'l1_regularization':0}
+            payload={'name':'l1 search','base_model':'HuggingFaceTB/SmolLM2-135M-Instruct','version_id':version['id'],
+                     'config':config,'optimization':{'trial_limit':2,'sampler':'tpe','exploration_rate':.2,'space':{'l1_regularization':[0,.0001],'l2_regularization':[0,.0001]}}}
+            status,group=self.request('POST',base+'/runs',payload)
+            self.assertEqual(status,201); sid=group['study']['id']
+            self.assertEqual(group['study']['exploration_rate'],.2)
+            self.assertEqual(self.request('POST',base+f'/optimizations/{sid}/start',{})[0],200)
+            auth='Bearer worker';claim='/api/v1/worker/jobs/claim'
+            self.assertIsNone(self.request('POST',claim,{'capabilities':['auto_sequence_v1']},authorization=auth)[1]['job'])
+            job=self.request('POST',claim,{'capabilities':['adapter_regularization_v1']},authorization=auth)[1]['job']
+            self.assertIsNotNone(job)
+            self.assertGreaterEqual(job['settings']['l1_regularization'],0)
+            self.assertLessEqual(job['settings']['l1_regularization'],.0001)
+            self.assertTrue(0<=job['settings']['l2_regularization']<=.0001)
 
     def test_advanced_run_is_capability_gated_and_prunes_only_its_old_checkpoints(self):
         with patch.dict(os.environ, {'LLM_TRON_WORKER_TOKEN':'worker','LLM_TRON_TRAINING_ENABLED':'1'}):
@@ -411,8 +450,10 @@ class ProjectAPITest(unittest.TestCase):
             self.assertEqual(self.request('DELETE',f'{base}/{tid}')[0],200)
             self.assertEqual(self.request('GET',f'{base}/{tid}')[0],404)
             with database(Path(self.tmp.name)/'data.sqlite3') as db:
-                self.assertIsNotNone(db.execute('SELECT deleted_at FROM worker_tasks WHERE id=?',(tid,)).fetchone()[0])
+                self.assertIsNone(db.execute('SELECT id FROM worker_tasks WHERE id=?',(tid,)).fetchone())
+                self.assertIsNotNone(db.execute('SELECT task_id FROM task_cleanup_queue WHERE task_id=?',(tid,)).fetchone())
             _,queued=self.request('POST',base,{'kind':'playground','model_id':mid,'input':'another'})
+            self.assertGreater(queued['id'],tid)
             self.assertEqual(self.request('POST',f'{base}/{queued["id"]}/cancel',{})[0],200)
             self.assertEqual(self.request('GET',f'{base}/{queued["id"]}')[1]['state'],'cancelled')
             self.assertIsNone(self.request('POST','/api/v1/worker/tasks/claim',{},authorization='Bearer worker')[1]['task'])
@@ -579,9 +620,15 @@ class ProjectAPITest(unittest.TestCase):
             self.assertEqual(self.request('DELETE',run_path)[0],200)
             self.assertEqual(self.request('GET',run_path)[0],404)
             with database(Path(self.tmp.name)/'data.sqlite3') as db:
-                self.assertTrue(db.execute('SELECT deleted_at FROM runs WHERE id=?',(run['id'],)).fetchone()[0])
-                self.assertGreater(db.execute('SELECT count(*) FROM job_artifacts WHERE attempt_id=?',(job['attempt_id'],)).fetchone()[0],0)
-
+                self.assertIsNone(db.execute('SELECT id FROM runs WHERE id=?',(run['id'],)).fetchone())
+                self.assertEqual(db.execute('SELECT count(*) FROM job_artifacts WHERE attempt_id=?',(job['attempt_id'],)).fetchone()[0],0)
+                self.assertEqual(db.execute('SELECT count(*) FROM job_events WHERE attempt_id=?',(job['attempt_id'],)).fetchone()[0],0)
+            self.assertFalse((Path(self.tmp.name)/'artifacts'/str(job['attempt_id'])).exists())
+            heartbeat=self.request('POST','/api/v1/worker/heartbeat',{'name':'worker','details':{}},authorization=auth)[1]
+            self.assertIn(job['attempt_id'],heartbeat['cleanup_attempts'])
+            self.assertEqual(self.request('POST','/api/v1/worker/cleanup',{'attempts':[job['attempt_id']]},authorization=auth)[0],200)
+            with database(Path(self.tmp.name)/'data.sqlite3') as db:
+                self.assertEqual(db.execute('SELECT count(*) FROM run_cleanup_queue').fetchone()[0],0)
 
     def test_worker_heartbeat_requires_token_and_reports_status(self):
         with patch.dict(os.environ, {'LLM_TRON_WORKER_TOKEN': 'secret'}):

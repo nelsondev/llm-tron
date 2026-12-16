@@ -34,6 +34,8 @@ def advanced_options(config, training_examples):
     scheduler = config.get('scheduler', 'constant')
     if scheduler not in ('constant', 'linear', 'cosine'):
         raise ValueError('Choose a valid learning-rate schedule')
+    attention=config.get('attention_implementation','sdpa')
+    if attention not in ('auto','eager','sdpa'): raise ValueError('Choose a valid attention implementation')
     policy = config.get('checkpoint_policy', 'best_latest')
     if policy not in ('best_latest', 'all'):
         raise ValueError('Choose a valid checkpoint policy')
@@ -49,5 +51,8 @@ def advanced_options(config, training_examples):
             'lora_alpha':integer('lora_alpha', 16, 1, 256),
             'lora_dropout':number('lora_dropout', .05, 0, .5),
             'weight_decay':number('weight_decay', .01, 0, 1),
+            'attention_implementation':attention,
+            'l1_regularization':number('l1_regularization', 0, 0, .1),
+            'l2_regularization':number('l2_regularization', 0, 0, .1),
             'scheduler':scheduler, 'warmup_ratio':number('warmup_ratio', 0, 0, .5),
             'eval_interval':integer('eval_interval', 60, 1, 10000), 'checkpoint_policy':policy}

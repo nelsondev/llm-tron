@@ -23,6 +23,9 @@ def validate(settings, train_count):
     if 'early_stopping_min_delta' in settings: number('early_stopping_min_delta',0,1)
     if 'auto_batch_size' in settings and type(settings['auto_batch_size']) is not bool: raise ValueError('Invalid auto_batch_size')
     if 'auto_sequence_length' in settings and type(settings['auto_sequence_length']) is not bool: raise ValueError('Invalid auto_sequence_length')
+    if settings.get('attention_implementation','sdpa') not in ('auto','eager','sdpa'): raise ValueError('Invalid attention implementation')
+    if 'l1_regularization' in settings: number('l1_regularization',0,.1)
+    if 'l2_regularization' in settings: number('l2_regularization',0,.1)
     number('lora_dropout', 0, .5); number('warmup_ratio', 0, .5); number('weight_decay', 0, 1)
     if settings.get('scheduler') not in ('constant', 'linear', 'cosine'):
         raise ValueError('Invalid scheduler')

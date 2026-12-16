@@ -1,8 +1,16 @@
 """Sequential Optuna studies using the existing transactional training queue."""
 import json
+import logging
 import math
+import random
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from . import jobs
 from .store import canonical
+
+_gp_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix='optuna-gp')
+_gp_pending = {}
+_gp_lock = threading.Lock()
 
 
 def install(db):
@@ -18,6 +26,8 @@ def install(db):
     if 'pruned_at_step' not in {r['name'] for r in db.execute('PRAGMA table_info(optimization_trials)')}:
         db.execute('ALTER TABLE optimization_trials ADD COLUMN pruned_at_step INTEGER')
     columns={r['name'] for r in db.execute('PRAGMA table_info(optimization_studies)')}
+    if 'sampler' not in columns: db.execute("ALTER TABLE optimization_studies ADD COLUMN sampler TEXT NOT NULL DEFAULT 'tpe'")
+    if 'exploration_rate' not in columns: db.execute("ALTER TABLE optimization_studies ADD COLUMN exploration_rate REAL NOT NULL DEFAULT 0")
     if 'time_limit_seconds' not in columns: db.execute('ALTER TABLE optimization_studies ADD COLUMN time_limit_seconds INTEGER')
     if 'started_at' not in columns: db.execute('ALTER TABLE optimization_studies ADD COLUMN started_at TEXT')
     if 'completion_reason' not in columns: db.execute('ALTER TABLE optimization_studies ADD COLUMN completion_reason TEXT')
@@ -34,13 +44,18 @@ def create(db, project_id, source_id, name, data):
         raise ValueError('Provide optimization settings')
     limit, space = data.get('trial_limit'), data.get('space')
     time_limit=data.get('time_limit_seconds')
+    sampler=data.get('sampler','tpe')
+    exploration=data.get('exploration_rate',0)
+    if type(exploration) not in (int,float) or not math.isfinite(exploration) or not 0 <= exploration <= 1:
+        raise ValueError('Exploration must be between 0% and 100%')
+    if sampler not in ('tpe','gaussian'): raise ValueError('Choose TPE or Gaussian process sampling')
     if time_limit is not None and (type(time_limit) is not int or not 300 <= time_limit <= 604800):
         raise ValueError('Time budget must be between 5 minutes and 7 days')
     if type(limit) is not int or not 2 <= limit <= 96:
         raise ValueError('Choose between 2 and 96 trials')
-    if not isinstance(space, dict) or not space or set(space) - {'steps', 'learning_rate', 'lora_rank', 'lora_dropout', 'weight_decay'}:
+    if not isinstance(space, dict) or not space or set(space) - {'steps', 'learning_rate', 'lora_rank', 'lora_dropout', 'weight_decay', 'l1_regularization', 'l2_regularization'}:
         raise ValueError('Choose at least one supported optimization parameter')
-    bounds = {'steps': (1, 10000), 'learning_rate': (0.000001, 0.001), 'lora_rank': (1, 64), 'lora_dropout': (0, .5), 'weight_decay': (0, 1)}
+    bounds = {'steps': (1, 10000), 'learning_rate': (0.000001, 0.001), 'lora_rank': (1, 64), 'lora_dropout': (0, .5), 'weight_decay': (0, 1), 'l1_regularization': (0, .1), 'l2_regularization': (0, .1)}
     normalized = {}
     for key, values in space.items():
         if not isinstance(values, list) or len(values) != 2 or any(type(x) not in (int, float) or not math.isfinite(x) for x in values):
@@ -55,7 +70,7 @@ def create(db, project_id, source_id, name, data):
         raise ValueError('Optimization requires the new training settings')
     if not db.execute("SELECT 1 FROM version_examples WHERE version_id=? AND split='valid'", (source['version_id'],)).fetchone():
         raise ValueError('Optimization requires validation examples')
-    return db.execute('INSERT INTO optimization_studies(project_id,source_run_id,name,search_space,trial_limit,time_limit_seconds) VALUES (?,?,?,?,?,?)', (project_id, source_id, name.strip(), canonical(normalized), limit,time_limit)).lastrowid
+    return db.execute('INSERT INTO optimization_studies(project_id,source_run_id,name,search_space,trial_limit,time_limit_seconds,sampler,exploration_rate) VALUES (?,?,?,?,?,?,?,?)', (project_id, source_id, name.strip(), canonical(normalized), limit,time_limit,sampler,exploration)).lastrowid
 
 
 def details(db, project_id, study_id):
@@ -71,7 +86,8 @@ def details(db, project_id, study_id):
             trial['display_status'] = 'pruned' if trial['status'] == 'cancelled' else 'pruning'
         else:
             trial['display_status'] = trial['status']
-        result = score_info(db, trial['id'], trial['config']) if trial['status'] == 'completed' else None
+        result = (score_info(db, trial['id'], trial['config']) if trial['status'] == 'completed' else
+                  pruned_score_info(db, trial['id'], trial['pruned_at_step']) if trial['display_status'] in ('pruned', 'pruning') else None)
         trial['validation_loss'] = result['loss'] if result else None
         trial['validation_event_id'] = result['event_id'] if result else None
         trial['validation_recorded_at'] = result['recorded_at'] if result else None
@@ -93,6 +109,20 @@ def score_info(db, run_id, config):
     return {'loss':loss, 'event_id':losses[-1][1], 'recorded_at':losses[-1][2]}
 
 
+def pruned_score_info(db, run_id, pruned_at_step):
+    """Return the last checkpoint at or before pruning, not a completed score."""
+    attempt = db.execute('SELECT id FROM job_attempts WHERE run_id=? ORDER BY id DESC LIMIT 1', (run_id,)).fetchone()
+    if not attempt or type(pruned_at_step) is not int:
+        return None
+    for row in db.execute("SELECT id,created_at,message FROM job_events WHERE attempt_id=? AND kind='log' AND instr(message, ?) > 0 ORDER BY id DESC", (attempt['id'], '"validation_loss"')):
+        try:
+            event=json.loads(row['message']); value=event.get('validation_loss'); step=event.get('step')
+            if event.get('event') == 'checkpoint' and type(step) is int and step <= pruned_at_step and type(value) in (int,float) and math.isfinite(value):
+                return {'loss':value, 'event_id':row['id'], 'recorded_at':row['created_at']}
+        except (ValueError, TypeError, AttributeError): pass
+    return None
+
+
 def start(db, project_id, study_id):
     group = details(db, project_id, study_id)
     if group['study']['state'] != 'draft': raise ValueError('Only a draft study can be started')
@@ -112,38 +142,81 @@ def cancel(db, project_id, study_id):
             jobs.cancel_run(db, project_id, trial['id'])
 
 
+def sample_parameters(sampler_name, space, observations, seed, exploration_rate=0):
+    """Reconstruct Optuna observations and suggest one parameter set."""
+    import optuna
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    distributions={key:(optuna.distributions.IntDistribution(*limits) if key in ('steps','lora_rank') else optuna.distributions.FloatDistribution(*limits,log=(key=='learning_rate'))) for key,limits in space.items()}
+    explore=random.Random(seed).random() < exploration_rate
+    if sampler_name=='gaussian' and not explore:
+        import torch
+        torch.set_num_threads(1)
+    sampler=(optuna.samplers.RandomSampler(seed=seed) if explore else
+             optuna.samplers.GPSampler(seed=seed,n_startup_trials=5) if sampler_name=='gaussian'
+             else optuna.samplers.TPESampler(seed=seed,n_startup_trials=5))
+    study=optuna.create_study(direction='minimize',sampler=sampler)
+    for observation in observations:
+        kwargs={'params':observation['params'],'distributions':distributions}
+        if 'value' in observation: kwargs['value']=observation['value']
+        else: kwargs.update(state=optuna.trial.TrialState.PRUNED,intermediate_values=observation['intermediate'])
+        study.add_trial(optuna.trial.create_trial(**kwargs))
+    sample=study.ask()
+    return {key:(sample.suggest_int(key,*limits) if key in ('steps','lora_rank') else sample.suggest_float(key,*limits,log=(key=='learning_rate'))) for key,limits in space.items()}
+
+
 def schedule(db):
     """Called only while the job-claim transaction holds the SQLite write lock."""
     install(db)
     if db.execute("SELECT 1 FROM runs WHERE status='queued' LIMIT 1").fetchone(): return
-    for study in db.execute("SELECT * FROM optimization_studies WHERE state='running' AND deleted_at IS NULL ORDER BY id").fetchall():
+    studies=db.execute("SELECT * FROM optimization_studies WHERE state='running' AND deleted_at IS NULL ORDER BY id").fetchall()
+    db_name=db.execute('PRAGMA database_list').fetchone()['file']
+    active_ids={study['id'] for study in studies}
+    with _gp_lock:
+        for key in list(_gp_pending):
+            if key[0]==db_name and key[1] not in active_ids:
+                _gp_pending.pop(key)[1].cancel()
+    for study in studies:
         group = details(db, study['project_id'], study['id']); trials = group['trials']
         if any(t['status'] in ('draft','queued','preparing','running','cancelling') for t in trials): continue
         expired=study['time_limit_seconds'] is not None and study['started_at'] is not None and db.execute("SELECT datetime(?) <= datetime('now', '-' || ? || ' seconds')",(study['started_at'],study['time_limit_seconds'])).fetchone()[0]
         if expired or len(trials) >= study['trial_limit']:
             db.execute("UPDATE optimization_studies SET state='completed',completion_reason=? WHERE id=?", ('time_budget' if expired else 'trial_limit',study['id'])); continue
-        import optuna
-        optuna.logging.set_verbosity(optuna.logging.WARNING)
         space = group['study']['search_space']
-        distributions = {key: (optuna.distributions.IntDistribution(*limits) if key in ('steps', 'lora_rank') else optuna.distributions.FloatDistribution(*limits, log=(key == 'learning_rate'))) for key, limits in space.items()}
-        sampler = optuna.samplers.TPESampler(seed=study['id'] * 1000 + len(trials), n_startup_trials=5)
-        opt = optuna.create_study(direction='minimize', sampler=sampler)
+        observations=[]
         for trial in trials:
-            if trial['validation_loss'] is not None:
-                opt.add_trial(optuna.trial.create_trial(params=trial['params'], distributions=distributions, value=trial['validation_loss']))
+            if trial['status'] == 'completed' and trial['validation_loss'] is not None:
+                observations.append({'params':trial['params'],'value':trial['validation_loss']})
             elif trial['display_status'] == 'pruned':
-                # Preserve real intermediate observations for TPE; never use failed
-                # or manually cancelled runs as if they were successful trials.
-                values = intermediate_values(db, trial['id'])
-                if values:
-                    opt.add_trial(optuna.trial.create_trial(params=trial['params'], distributions=distributions,
-                        state=optuna.trial.TrialState.PRUNED, intermediate_values=values))
-        sample = opt.ask()
-        params = {key: (sample.suggest_int(key, *limits) if key in ('steps', 'lora_rank') else sample.suggest_float(key, *limits, log=(key == 'learning_rate'))) for key, limits in space.items()}
+                values={step:loss for step,loss in intermediate_values(db,trial['id']).items() if step<=trial['pruned_at_step']}
+                if values: observations.append({'params':trial['params'],'intermediate':values})
+        seed=study['id'] * 1000 + len(trials)
+        if study['sampler']=='gaussian':
+            # Computing a Gaussian process can take seconds. Keep it off the
+            # claim transaction; the worker polls again when it is ready.
+            key=(db_name,study['id'])
+            signature=canonical({'source_run_id':study['source_run_id'],'space':space,'observations':observations,'seed':seed,'exploration_rate':study['exploration_rate']})
+            with _gp_lock:
+                pending=_gp_pending.get(key)
+                if not pending or pending[0]!=signature:
+                    if pending and not pending[1].done():
+                        return
+                    _gp_pending[key]=(signature,_gp_executor.submit(sample_parameters,'gaussian',space,observations,seed,study['exploration_rate']))
+                    return
+                future=pending[1]
+                if not future.done(): return
+                del _gp_pending[key]
+            try:
+                params=future.result()
+            except Exception:
+                logging.exception('Gaussian sampler failed for study %s', study['id'])
+                db.execute("UPDATE optimization_studies SET state='failed',completion_reason='sampler_failed' WHERE id=?",(study['id'],))
+                return
+        else:
+            params=sample_parameters('tpe',space,observations,seed,study['exploration_rate'])
         source = db.execute('SELECT * FROM runs WHERE id=?', (study['source_run_id'],)).fetchone()
         config = json.loads(source['config']); config.update(params)
-        number = len(trials) + 1
-        rid = db.execute("INSERT INTO runs(project_id,version_id,name,base_model,config,status) VALUES (?,?,?,?,?,'draft')", (study['project_id'], source['version_id'], f"{study['name']} · trial {number}", source['base_model'], canonical(config))).lastrowid
+        number = max((t['number'] for t in trials),default=0) + 1
+        rid = db.execute("INSERT INTO runs(id,project_id,version_id,name,base_model,config,status) VALUES (?,?,?,?,?,?,'draft')", (jobs.next_run_id(db), study['project_id'], source['version_id'], f"{study['name']} · trial {number}", source['base_model'], canonical(config))).lastrowid
         db.execute('INSERT INTO optimization_trials(study_id,number,run_id,params) VALUES (?,?,?,?)', (study['id'], number, rid, canonical(params)))
         try:
             jobs.queue_run(db, study['project_id'], rid)
@@ -197,7 +270,7 @@ def maybe_prune(db, attempt_id, events):
     optuna.logging.set_verbosity(optuna.logging.WARNING)
     # Short trials should be eligible too, but only after a meaningful amount
     # of training and (for current configurations) two validation checkpoints.
-    warmup = max(1, min(60, math.ceil(config['steps'] * .25)))
+    warmup = max(1, math.ceil(config['steps'] * .25))
     if config.get('eval_interval') and len(current) < 2: return
     study=optuna.create_study(direction='minimize',pruner=optuna.pruners.MedianPruner(n_startup_trials=3,n_warmup_steps=warmup,n_min_trials=3))
     for trial in completed:
