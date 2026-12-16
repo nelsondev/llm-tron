@@ -1,5 +1,8 @@
 """Authenticated web gateway in front of the loopback-only control API."""
 import http.client
+import json
+import time
+from urllib.parse import urlsplit
 import os
 import re
 import secrets
@@ -10,6 +13,8 @@ from pathlib import Path
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError
 from flask import Flask, Response, jsonify, request, session
+from flask_sock import Sock
+from simple_websocket import ConnectionClosed
 from flask_limiter import Limiter
 from flask_limiter.util import get_remote_address
 from flask_login import LoginManager, UserMixin, current_user, login_user, logout_user
@@ -56,6 +61,11 @@ def create_gateway(data_dir, core_address):
     Session(app)
     csrf = CSRFProtect(app)
     limiter = Limiter(get_remote_address, app=app, default_limits=[])
+    sock = Sock(app)
+    app.config['SOCK_SERVER_OPTIONS'] = {'max_message_size': 512 * 1024}
+    updates = threading.Condition()
+    update_sequence = [0]
+    browser_slots = threading.BoundedSemaphore(16)
     login = LoginManager(app)
     login.session_protection = 'strong'
     passwords = PasswordHasher()
@@ -376,6 +386,70 @@ def create_gateway(data_dir, core_address):
         if token is None: return jsonify(error='Pairing code is invalid, expired, or already used'), 403
         return jsonify(token=token), 201
 
+    @sock.route('/api/v1/worker/stream')
+    def worker_stream(ws):
+        authorization = request.headers.get('Authorization', '')
+        with database(root / 'llm-tron.sqlite3') as conn:
+            if not worker_auth.authorized(conn, authorization):
+                ws.close(message='Unauthorized')
+                return
+        while True:
+            try:
+                raw = ws.receive(timeout=45)
+                if raw is None:
+                    return
+                message = json.loads(raw)
+                path = message.get('path') if isinstance(message, dict) else None
+                value = message.get('body') if isinstance(message, dict) else None
+                if not isinstance(path, str) or not (path == '/api/v1/worker/heartbeat' or re.fullmatch(r'/api/v1/worker/jobs/[0-9]+/(?:event|status)', path)) or not isinstance(value, dict):
+                    ws.send(json.dumps({'status': 400, 'body': {'error': 'Invalid stream request'}}))
+                    continue
+                # Check every message, including after a credential is revoked.
+                with database(root / 'llm-tron.sqlite3') as conn:
+                    if not worker_auth.authorized(conn, authorization):
+                        ws.send(json.dumps({'status': 401, 'body': {'error': 'Unauthorized'}}))
+                        return
+                conn = http.client.HTTPConnection(core_address[0], core_address[1], timeout=30)
+                try:
+                    conn.request('POST', path, body=json.dumps(value), headers={'Authorization': authorization, 'Content-Type': 'application/json'})
+                    response = conn.getresponse()
+                    content = json.loads(response.read())
+                    status = response.status
+                finally:
+                    conn.close()
+                ws.send(json.dumps({'status': status, 'body': content}))
+                if status == 200 and not path.endswith('/status'):
+                    with updates:
+                        update_sequence[0] += 1
+                        updates.notify_all()
+            except (ConnectionClosed, TimeoutError, OSError, ValueError):
+                return
+
+    @sock.route('/api/v1/live')
+    def live_stream(ws):
+        # Cookies alone do not prevent cross-site WebSocket hijacking.
+        origin = request.headers.get('Origin', '')
+        if not current_user.is_authenticated or urlsplit(origin).netloc.lower() != request.host.lower():
+            ws.close(message='Unauthorized')
+            return
+        if not browser_slots.acquire(blocking=False):
+            ws.close(message='Too many connections')
+            return
+        try:
+            deadline = time.monotonic() + 60
+            last = -1
+            while time.monotonic() < deadline:
+                with updates:
+                    if last == update_sequence[0]:
+                        updates.wait(timeout=5)
+                    current = update_sequence[0]
+                ws.send(json.dumps({'type': 'changed' if current != last else 'keepalive'}))
+                last = current
+        except (ConnectionClosed, OSError):
+            pass
+        finally:
+            browser_slots.release()
+
     @app.route('/api/v1/worker/<path:subpath>', methods=['GET','POST','PUT','DELETE'])
     @csrf.exempt
     def worker_proxy(subpath): return proxy()
@@ -395,16 +469,26 @@ def create_gateway(data_dir, core_address):
 
 
 def main():
-    os.umask(0o077)
-    root=Path(os.environ.get('LLM_TRON_DATA_DIR',Path.home()/'.local/share/llm-tron'))
-    # Apply schema upgrades before concurrent requests can race on ALTER TABLE.
-    with database(root/'llm-tron.sqlite3') as db:
-        jobs.install(db); tasks.install(db); optimization.install(db)
-    core=ThreadingHTTPServer(('127.0.0.1',0),handler_for(root/'llm-tron.sqlite3'))
-    threading.Thread(target=core.serve_forever,daemon=True).start()
-    gateway=create_gateway(root,core.server_address)
-    from waitress import serve
-    serve(gateway,host=os.environ.get('LLM_TRON_HOST','127.0.0.1'),port=int(os.environ.get('LLM_TRON_PORT','8765')),threads=8,max_request_body_size=24*1024*1024)
+    from gunicorn.app.base import BaseApplication
+
+    class Server(BaseApplication):
+        def load_config(self):
+            self.cfg.set('bind', f"{os.environ.get('LLM_TRON_HOST', '127.0.0.1')}:{int(os.environ.get('LLM_TRON_PORT', '8765'))}")
+            self.cfg.set('workers', 1)
+            self.cfg.set('worker_class', 'gthread')
+            self.cfg.set('threads', 32)
+            self.cfg.set('timeout', 90)
+
+        def load(self):
+            os.umask(0o077)
+            root = Path(os.environ.get('LLM_TRON_DATA_DIR', Path.home() / '.local/share/llm-tron'))
+            with database(root / 'llm-tron.sqlite3') as db:
+                jobs.install(db); tasks.install(db); optimization.install(db)
+            core = ThreadingHTTPServer(('127.0.0.1', 0), handler_for(root / 'llm-tron.sqlite3'))
+            threading.Thread(target=core.serve_forever, daemon=True).start()
+            return create_gateway(root, core.server_address)
+
+    Server().run()
 
 
 if __name__ == '__main__': main()

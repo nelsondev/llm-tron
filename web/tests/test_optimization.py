@@ -81,6 +81,31 @@ class OptimizationTest(unittest.TestCase):
         optimization.maybe_prune(db,attempt,[{'message':json.dumps(event)}])
         self.assertEqual(db.execute("SELECT count(*) FROM job_events WHERE attempt_id=? AND kind='state'",(attempt,)).fetchone()[0],1)
 
+    def test_short_trials_are_pruned_only_after_two_comparable_checkpoints(self):
+        db=self.db
+        config=json.loads(db.execute('SELECT config FROM runs WHERE id=1').fetchone()[0])
+        config.update(steps=20, eval_interval=5)
+        db.execute('UPDATE runs SET config=? WHERE id=1',(canonical(config),))
+        sid=optimization.create(db,1,1,'short',{'trial_limit':5,'space':{'steps':[16,20]}})
+        optimization.start(db,1,sid)
+        for index in range(4):
+            optimization.schedule(db)
+            trial=optimization.details(db,1,sid)['trials'][-1]; run_id=trial['id']
+            state='completed' if index<3 else 'running'
+            db.execute('UPDATE runs SET status=? WHERE id=?',(state,run_id))
+            attempt=db.execute('INSERT INTO job_attempts(run_id,lease_hash,state) VALUES (?,?,?)',(run_id,'hash',state)).lastrowid
+            event={'event':'checkpoint','step':5,'validation_loss':1.0 if index<3 else 2.0}
+            db.execute("INSERT INTO job_events(attempt_id,kind,message) VALUES (?,'log',?)",(attempt,json.dumps(event)))
+            if index<3:
+                event={'event':'checkpoint','step':10,'validation_loss':1.0}
+                db.execute("INSERT INTO job_events(attempt_id,kind,message) VALUES (?,'log',?)",(attempt,json.dumps(event)))
+        optimization.maybe_prune(db,attempt,[{'message':json.dumps(event)}])
+        self.assertEqual(db.execute('SELECT state FROM job_attempts WHERE id=?',(attempt,)).fetchone()[0], 'running')
+        event={'event':'checkpoint','step':10,'validation_loss':2.0}
+        db.execute("INSERT INTO job_events(attempt_id,kind,message) VALUES (?,'log',?)",(attempt,json.dumps(event)))
+        optimization.maybe_prune(db,attempt,[{'message':json.dumps(event)}])
+        self.assertEqual(db.execute('SELECT state FROM job_attempts WHERE id=?',(attempt,)).fetchone()[0], 'cancelling')
+
     def test_optuna_suggests_integer_step_budgets(self):
         db=self.db
         data={'trial_limit':2,'space':{'steps':[50,75]}}

@@ -131,6 +131,13 @@ def schedule(db):
         for trial in trials:
             if trial['validation_loss'] is not None:
                 opt.add_trial(optuna.trial.create_trial(params=trial['params'], distributions=distributions, value=trial['validation_loss']))
+            elif trial['display_status'] == 'pruned':
+                # Preserve real intermediate observations for TPE; never use failed
+                # or manually cancelled runs as if they were successful trials.
+                values = intermediate_values(db, trial['id'])
+                if values:
+                    opt.add_trial(optuna.trial.create_trial(params=trial['params'], distributions=distributions,
+                        state=optuna.trial.TrialState.PRUNED, intermediate_values=values))
         sample = opt.ask()
         params = {key: (sample.suggest_int(key, *limits) if key in ('steps', 'lora_rank') else sample.suggest_float(key, *limits, log=(key == 'learning_rate'))) for key, limits in space.items()}
         source = db.execute('SELECT * FROM runs WHERE id=?', (study['source_run_id'],)).fetchone()
@@ -188,7 +195,11 @@ def maybe_prune(db, attempt_id, events):
     if len(completed)<3: return
     import optuna
     optuna.logging.set_verbosity(optuna.logging.WARNING)
-    study=optuna.create_study(direction='minimize',pruner=optuna.pruners.MedianPruner(n_startup_trials=3,n_warmup_steps=60,n_min_trials=3))
+    # Short trials should be eligible too, but only after a meaningful amount
+    # of training and (for current configurations) two validation checkpoints.
+    warmup = max(1, min(60, math.ceil(config['steps'] * .25)))
+    if config.get('eval_interval') and len(current) < 2: return
+    study=optuna.create_study(direction='minimize',pruner=optuna.pruners.MedianPruner(n_startup_trials=3,n_warmup_steps=warmup,n_min_trials=3))
     for trial in completed:
         study.add_trial(optuna.trial.create_trial(value=trial['validation_loss'],intermediate_values=intermediate_values(db,trial['id'])))
     candidate=study.ask()

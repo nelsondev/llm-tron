@@ -59,6 +59,16 @@ def encode_examples(tokenizer, rows, system_prompt, max_tokens):
     return encoded, lengths, exceeded
 
 
+def choose_sequence_limit(lengths, ceiling):
+    """Choose the smallest supported limit covering the complete snapshot."""
+    if not lengths:
+        raise ValueError('Dataset must contain examples')
+    selected = next ( (limit for limit in ALLOWED_LENGTHS if max(lengths) <= limit <= ceiling), None)
+    if selected is None:
+        raise ValueError('Dataset exceeds the allowed sequence length; no truncation was performed')
+    return selected
+
+
 def train(job_path, output_dir):
     import torch
     from device import device_name, peak_memory, model_dtype, memory_metrics, release_unused_cache, configure_auto_cuda_memory_limit
@@ -93,6 +103,11 @@ def train(job_path, output_dir):
         print(json.dumps({'event': 'over_limit', 'examples': exceeded[start:start + 20]}), flush=True)
     if exceeded:
         raise ValueError(f'{len(exceeded)} examples exceed the configured {max_tokens}-token limit; no truncation was performed')
+    if settings.get('auto_sequence_length') is True:
+        selected_limit = choose_sequence_limit(lengths, max_tokens)
+        print(json.dumps({'event': 'sequence_selected', 'limit': selected_limit, 'max_tokens': max(lengths), 'ceiling': max_tokens}), flush=True)
+        job['max_seq_length'] = selected_limit
+        max_tokens = selected_limit
     config = AutoConfig.from_pretrained(model_id, revision=revision, trust_remote_code=False)
     model = AutoModelForCausalLM.from_pretrained(model_id, revision=revision, config=config, torch_dtype=model_dtype(config, device), attn_implementation='sdpa', trust_remote_code=False)
     context_limit = getattr(model.config, 'max_position_embeddings', None)

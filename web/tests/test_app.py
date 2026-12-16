@@ -212,6 +212,29 @@ class ProjectAPITest(unittest.TestCase):
         self.assertAlmostEqual(data['seconds_per_step'],10,places=2)
         self.assertIsNone(self.request('GET',base+'/training-estimate?model=another%2Fmodel')[1]['seconds_per_step'])
 
+    def test_estimate_and_suggestion_require_matching_provenance(self):
+        import hashlib
+        _,project=self.request('POST','/api/v1/projects',{'name':'Matching','task_type':'text'})
+        base=f"/api/v1/projects/{project['id']}"
+        revision='a'*40
+        config={'steps':100,'model_revision':revision,'batch_size':2,'gradient_accumulation_steps':4,
+                'max_seq_length':1024,'prompt_sha256':hashlib.sha256(b'').hexdigest(),
+                'learning_rate':0.0001,'checkpoint_policy':'best_latest'}
+        with database(Path(self.tmp.name)/'data.sqlite3') as db:
+            jobs.install(db)
+            db.execute("INSERT INTO versions(id,project_id,name,seed,sha256) VALUES (1,?,'v','42','hash')",(project['id'],))
+            for name,values,loss in [('match',config,1.0),('different batch',{**config,'batch_size':4},.2),('different prompt',{**config,'prompt_sha256':'different'},.1)]:
+                rid=db.execute("INSERT INTO runs(project_id,version_id,name,base_model,config,status) VALUES (?,1,?,'example/model',?,'completed')",(project['id'],name,json.dumps(values))).lastrowid
+                aid=db.execute("INSERT INTO job_attempts(run_id,lease_hash,state,created_at,updated_at) VALUES (?,'hash','completed',datetime('now','-100 seconds'),datetime('now'))",(rid,)).lastrowid
+                db.execute("INSERT INTO job_events(attempt_id,kind,message) VALUES (?,'log',?)",(aid,json.dumps({'event':'checkpoint','step':10,'validation_loss':loss})))
+                db.execute("INSERT INTO job_events(attempt_id,kind,message) VALUES (?,'log',?)",(aid,json.dumps({'status':'completed','completed_steps':10})))
+        query=f'?model=example%2Fmodel&revision={revision}&version_id=1&batch_size=2&accumulation=4&sequence=1024'
+        status,data=self.request('GET',base+'/training-estimate'+query)
+        self.assertEqual(status,200); self.assertTrue(data['matched_settings'])
+        self.assertEqual(data['samples'],1); self.assertEqual(data['suggestion']['validation_loss'],1.0)
+        self.assertEqual(data['suggestion']['learning_rate'],0.0001)
+        self.assertIsNone(self.request('GET',base+'/training-estimate'+query.replace('sequence=1024','sequence=2048'))[1]['suggestion'])
+
     def test_auto_training_requires_capable_worker(self):
         with patch.dict(os.environ, {'LLM_TRON_WORKER_TOKEN':'worker','LLM_TRON_TRAINING_ENABLED':'1'}):
             _,project=self.request('POST','/api/v1/projects',{'name':'Automatic','task_type':'text'})

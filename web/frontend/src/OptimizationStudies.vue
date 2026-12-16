@@ -7,7 +7,7 @@ import UiButton from './ui/UiButton.vue'
 import CardHeading from './ui/CardHeading.vue'
 import PopoverMenu from './PopoverMenu.vue'
 import MenuItem from './ui/MenuItem.vue'
-import { EyeIcon, TrashIcon } from '@heroicons/vue/24/outline'
+import { EyeIcon, TrashIcon, PlayIcon } from '@heroicons/vue/24/outline'
 const LossHistoryChart=defineAsyncComponent(()=>import('./LossHistoryChart.vue'))
 const props=defineProps({projectId:[String,Number], api:Function, refreshKey:Number, canTrain:Boolean, confirmRemoval:Function, view:{type:String,default:'grid'}})
 const emit=defineEmits(['view-run','error','count','changed'])
@@ -23,7 +23,8 @@ async function load(){ const id=props.projectId, token=++generation; if(!id){stu
 async function action(group,what){ busy.value=group.study.id;try {await props.api(`/projects/${props.projectId}/optimizations/${group.study.id}/${what}`,{method:'POST',body:'{}'});await load()}catch(e){emit('error',e.message)}finally{busy.value=null} }
 async function remove(group){ if(!await props.confirmRemoval(group.study.name,'This study and its generated runs will be removed from the training list. Their saved data and artifacts are retained.')) return; busy.value=group.study.id;try {await props.api(`/projects/${props.projectId}/optimizations/${group.study.id}`,{method:'DELETE'});selectedId.value=null;await load();emit('changed')}catch(e){emit('error',e.message)}finally{busy.value=null} }
 function openRun(id){selectedId.value=null;emit('view-run',id)}
-watch(()=>[props.projectId,props.refreshKey],()=>{selectedId.value=null;load()})
+watch(()=>props.projectId,()=>{selectedId.value=null;load()})
+watch(()=>props.refreshKey,()=>load())
 onMounted(()=>{load();timer=setInterval(load,15000)})
 onBeforeUnmount(()=>{generation++;clearInterval(timer)})
 </script>
@@ -34,7 +35,7 @@ onBeforeUnmount(()=>{generation++;clearInterval(timer)})
         <div class="card-metrics mt-4"><div><span>Trials</span><strong>{{ g.trials.length }} / {{ g.study.trial_limit }}</strong></div><div><span>Best loss</span><strong>{{ best(g)?.validation_loss?.toFixed(4) ?? '—' }}</strong></div><div><span>Pruned</span><strong>{{ g.trials.filter(t=>t.display_status==='pruned').length }}</strong></div></div>
         <div class="mt-3 h-1.5 overflow-hidden rounded-full bg-[#393543]"><div class="h-full rounded-full bg-[#74b9e5]" :style="{width:`${100*g.trials.filter(t=>!active(t)).length/g.study.trial_limit}%`}"></div></div>
         <p class="mt-3 text-xs text-[#aaa3b3]">{{ g.trials.find(active) ? `Trial ${g.trials.find(active).number} · ${g.trials.find(active).display_status}` : g.study.state==='draft' ? 'Ready to start' : `${g.trials.filter(t=>t.status==='completed').length} completed` }}</p>
-      </div><div class="workspace-card__actions"><span class="mr-auto text-xs text-[#9992a0]">Validation loss · lower is better</span><PopoverMenu :label="`Actions for ${g.study.name}`"><template #default="{close}"><MenuItem @click="close();selectedId=g.study.id"><EyeIcon class="h-4 w-4"/> View study</MenuItem><MenuItem class="text-red-300" :disabled="!!busy || g.study.state==='running' || g.trials.some(active)" @click="close();remove(g)"><TrashIcon class="h-4 w-4"/> Remove study</MenuItem></template></PopoverMenu></div>
+      </div><div class="workspace-card__actions"><span class="mr-auto text-xs text-[#9992a0]">Validation loss · lower is better</span><button v-if="g.study.state==='draft' && canTrain" type="button" class="icon-control text-[#9ed8b4] disabled:cursor-not-allowed disabled:opacity-50" :disabled="!!busy" :aria-label="`Start ${g.study.name}`" :title="`Start ${g.study.name}`" @click.stop="action(g,'start')"><PlayIcon class="h-4 w-4"/></button><PopoverMenu :label="`Actions for ${g.study.name}`"><template #default="{close}"><MenuItem @click="close();selectedId=g.study.id"><EyeIcon class="h-4 w-4"/> View study</MenuItem><MenuItem class="text-red-300" :disabled="!!busy || g.study.state==='running' || g.trials.some(active)" @click="close();remove(g)"><TrashIcon class="h-4 w-4"/> Remove study</MenuItem></template></PopoverMenu></div>
     </WorkspaceCard>
   </div>
   <StandardDialog v-if="selected" :title="selected.study.name" eyebrow="OPTUNA STUDY" wide @close="selectedId=null">

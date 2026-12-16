@@ -540,23 +540,55 @@ def handler_for(db_path):
                 estimate_match = re.fullmatch(r'/api/v1/projects/(\d+)/training-estimate', path)
                 if estimate_match and method == 'GET':
                     pid=int(estimate_match.group(1)); require_project(db,pid); jobs.install(db)
-                    model=parse_qs(parsed.query).get('model',[''])[0]
+                    query=parse_qs(parsed.query)
+                    model=query.get('model',[''])[0]
                     if not model or len(model)>300: raise ValueError('Choose a model')
-                    rates=[]
-                    rows=db.execute("""SELECT a.id,a.created_at,a.updated_at,r.config,
+                    # Matching is optional for older clients; new clients provide
+                    # enough provenance to avoid mixing unrelated training runs.
+                    version=query.get('version_id',[''])[0]
+                    revision=query.get('revision',[''])[0]
+                    batch=query.get('batch_size',[''])[0]
+                    accumulation=query.get('accumulation',[''])[0]
+                    sequence=query.get('sequence',[''])[0]
+                    prompt_id=query.get('prompt_id',[''])[0]
+                    comparable=all((version,revision,batch,accumulation,sequence))
+                    prompt_hash=None
+                    if comparable:
+                        if not all(v.isdigit() for v in (version,batch,accumulation,sequence)) or not re.fullmatch(r'[0-9a-f]{40}', revision):
+                            raise ValueError('Invalid training estimate settings')
+                        if not db.execute('SELECT 1 FROM versions WHERE id=? AND project_id=? AND deleted_at IS NULL',(int(version),pid)).fetchone():
+                            raise ValueError('Dataset version not found')
+                        if prompt_id:
+                            if not prompt_id.isdigit(): raise ValueError('Invalid prompt')
+                            prompt=db.execute('SELECT content FROM project_prompts WHERE id=? AND project_id=?',(int(prompt_id),pid)).fetchone()
+                            if not prompt: raise ValueError('Prompt not found')
+                        else:
+                            prompt=db.execute('SELECT system_prompt AS content FROM project_context WHERE project_id=?',(pid,)).fetchone()
+                        prompt_hash=hashlib.sha256((prompt['content'] if prompt else '').encode()).hexdigest()
+                    rates=[]; best=None
+                    rows=db.execute("""SELECT a.id,a.created_at,a.updated_at,r.id AS run_id,r.version_id,r.config,
                         (julianday(a.updated_at)-julianday(a.created_at))*86400 AS seconds
                         FROM job_attempts a JOIN runs r ON r.id=a.run_id
                         WHERE r.project_id=? AND r.base_model=? AND r.deleted_at IS NULL AND a.state='completed'
-                        ORDER BY a.id DESC LIMIT 10""",(pid,model)).fetchall()
+                        ORDER BY a.id DESC LIMIT 100""",(pid,model)).fetchall()
                     for row in rows:
                         settings=json.loads(row['config']);steps=settings.get('steps');seconds=row['seconds']
-                        for event in db.execute("SELECT message FROM job_events WHERE attempt_id=? AND kind='log' AND instr(message, '\"completed_steps\"')>0 ORDER BY id DESC LIMIT 1",(row['id'],)):
+                        if comparable and (row['version_id'] != int(version) or settings.get('model_revision') != revision
+                            or settings.get('batch_size') != int(batch) or settings.get('gradient_accumulation_steps') != int(accumulation)
+                            or settings.get('max_seq_length') != int(sequence) or settings.get('prompt_sha256') != prompt_hash):
+                            continue
+                        for event in db.execute("SELECT message FROM job_events WHERE attempt_id=? AND kind='log' AND instr(message, ?) > 0 ORDER BY id DESC LIMIT 1",(row['id'], '"completed_steps"')):
                             try:
                                 event_steps=json.loads(event['message']).get('completed_steps')
                                 if type(event_steps) is int and event_steps>0: steps=event_steps
                             except (ValueError,TypeError,AttributeError): pass
-                        if type(steps) is int and steps>0 and seconds and seconds>0: rates.append(seconds/steps)
-                    return self.send_json(200,{'seconds_per_step':statistics.median(rates) if rates else None,'samples':len(rates)})
+                        if type(steps) is int and steps>0 and seconds and seconds>0 and len(rates)<10: rates.append(seconds/steps)
+                        if comparable:
+                            rate=settings.get('learning_rate')
+                            scored=optimization.score_info(db,row['run_id'],settings)
+                            if type(rate) in (float,int) and 0.000001<=rate<=0.001 and scored and (best is None or scored['loss']<best['validation_loss']):
+                                best={'learning_rate':rate,'validation_loss':scored['loss'],'run_id':row['run_id']}
+                    return self.send_json(200,{'seconds_per_step':statistics.median(rates) if rates else None,'samples':len(rates),'matched_settings':comparable,'suggestion':best})
                 match = re.fullmatch(r'/api/v1/projects/(\d+)(?:/(examples|imports|versions|runs|context|heldout|prompts|summary)(?:/(\d+))?)?', path)
                 if not match:
                     raise LookupError('Not found')
@@ -815,6 +847,8 @@ def handler_for(db_path):
                         if selected_model:
                             config['model_revision'] = selected_model['revision']
                             config['worker_capability'] = ('auto_training_v1' if advanced and (advanced['auto_batch_size'] or advanced['early_stopping_patience']) else 'advanced_training_v1') if advanced else 'dynamic_model_v1'
+                        if advanced and advanced['auto_sequence_length']:
+                            config['worker_capability'] = 'auto_sequence_v1'
                         limit_row = db.execute("SELECT value FROM app_settings WHERE key='max_sequence_length'").fetchone()
                         if limit_row and config.get('max_seq_length',512) > int(limit_row['value']):
                             raise ValueError('Sequence length exceeds the workspace GPU limit in settings')

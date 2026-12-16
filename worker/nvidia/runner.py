@@ -1,8 +1,10 @@
 """Authenticated, outbound-only single-job GPU worker runner."""
 import json
+import io
 import base64
 import os
 import queue
+import re
 import secrets
 import shutil
 import signal
@@ -27,7 +29,56 @@ NAME = os.environ.get('LLM_TRON_WORKER_NAME', 'gpu-worker')
 WORKER_DIR = Path(__file__).resolve().parent
 
 
+_stream = None
+_stream_retry_at = 0
+
+
+def stream_post(path, value):
+    """Use a persistent connection only for replay-safe reports."""
+    global _stream, _stream_retry_at
+    try:
+        import websocket
+    except ImportError:
+        return None
+    if _stream is None:
+        if time.monotonic() < _stream_retry_at:
+            return None
+        url = ('wss://' + BASE[8:] if BASE.startswith('https://') else 'ws://' + BASE[7:]) + '/api/v1/worker/stream'
+        sslopt = {'cert_reqs': ssl.CERT_REQUIRED}
+        if os.environ.get('LLM_TRON_CA_FILE'):
+            sslopt['ca_certs'] = os.environ['LLM_TRON_CA_FILE']
+        try:
+            _stream = websocket.create_connection(url, header=['Authorization: Bearer ' + TOKEN], timeout=10, sslopt=sslopt, enable_multithread=True)
+        except (OSError, websocket.WebSocketException):
+            _stream_retry_at = time.monotonic() + 30
+            return None
+    try:
+        _stream.send(json.dumps({'path': path, 'body': value}))
+        response = json.loads(_stream.recv())
+        if not isinstance(response, dict) or not isinstance(response.get('body'), dict) or type(response.get('status')) is not int:
+            raise ValueError('Invalid worker stream response')
+        if response['status'] != 200:
+            raise urllib.error.HTTPError(BASE + path, response['status'], 'Worker stream request failed', {}, io.BytesIO(json.dumps(response['body']).encode()))
+        return response['body']
+    except urllib.error.HTTPError:
+        raise
+    except (OSError, ValueError, websocket.WebSocketException):
+        try:
+            _stream.close()
+        except Exception:
+            pass
+        _stream = None
+        _stream_retry_at = time.monotonic() + 30
+        return None
+
+
 def post(path, value):
+    # Claims, state transitions, and artifacts use HTTP because they are not
+    # safe to replay after an ambiguous connection failure.
+    if path == '/api/v1/worker/heartbeat' or re.fullmatch(r'/api/v1/worker/jobs/[0-9]+/(?:status|event)', path):
+        result = stream_post(path, value)
+        if result is not None:
+            return result
     req = urllib.request.Request(BASE + path, data=json.dumps(value).encode(), headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + TOKEN}, method='POST')
     with urllib.request.urlopen(req, context=CONTEXT, timeout=10) as response:
         return json.load(response)
@@ -61,7 +112,7 @@ def retry_post(path, value, max_elapsed=120):
 def heartbeat():
     from device import gpu_cards
     backend, cards = gpu_cards()
-    retry_post('/api/v1/worker/heartbeat', {'name': NAME, 'details': {'gpus': cards, 'backend': backend, 'training_supported': bool(cards), 'capabilities':['inference_tasks_v1','dynamic_model_v1','advanced_training_v1','auto_training_v1'], 'max_seq_length':3072}})
+    retry_post('/api/v1/worker/heartbeat', {'name': NAME, 'details': {'gpus': cards, 'backend': backend, 'training_supported': bool(cards), 'capabilities':['inference_tasks_v1','dynamic_model_v1','advanced_training_v1','auto_training_v1','auto_sequence_v1'], 'max_seq_length':3072}})
     return cards
 
 
@@ -191,9 +242,12 @@ def execute(job):
     report(attempt, lease, 'update', state='running')
     process = subprocess.Popen([sys.executable, str(WORKER_DIR / 'train.py'), str(job_file), str(job_dir / 'output')], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, start_new_session=True)
     lines = queue.Queue()
+    output_ready = threading.Event()
     def read_output():
         for line in process.stdout:
             lines.put(line.rstrip()[:4000])
+            output_ready.set()
+        output_ready.set()
     reader = threading.Thread(target=read_output, daemon=True)
     reader.start()
     next_heartbeat = time.monotonic() + 25
@@ -256,7 +310,9 @@ def execute(job):
                 next_artifact_scan = time.monotonic() + 5
             if process.poll() is not None and not reader.is_alive() and lines.empty():
                 break
-            time.sleep(0.05 if not lines.empty() else 2)
+            if lines.empty():
+                output_ready.wait(timeout=2)
+                output_ready.clear()
         code = process.wait()
         reader.join(timeout=5)
         while not lines.empty():
@@ -306,7 +362,7 @@ def main():
                 print('Waiting for at least 2 GiB of free GPU memory', flush=True)
                 time.sleep(30)
                 continue
-            job = post('/api/v1/worker/jobs/claim', {'capabilities':['dynamic_model_v1','advanced_training_v1','auto_training_v1']})['job']
+            job = post('/api/v1/worker/jobs/claim', {'capabilities':['dynamic_model_v1','advanced_training_v1','auto_training_v1','auto_sequence_v1']})['job']
             if job:
                 execute(job)
             else:

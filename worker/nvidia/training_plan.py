@@ -22,6 +22,7 @@ def validate(settings, train_count):
     if 'early_stopping_patience' in settings: integer('early_stopping_patience',0,20)
     if 'early_stopping_min_delta' in settings: number('early_stopping_min_delta',0,1)
     if 'auto_batch_size' in settings and type(settings['auto_batch_size']) is not bool: raise ValueError('Invalid auto_batch_size')
+    if 'auto_sequence_length' in settings and type(settings['auto_sequence_length']) is not bool: raise ValueError('Invalid auto_sequence_length')
     number('lora_dropout', 0, .5); number('warmup_ratio', 0, .5); number('weight_decay', 0, 1)
     if settings.get('scheduler') not in ('constant', 'linear', 'cosine'):
         raise ValueError('Invalid scheduler')
