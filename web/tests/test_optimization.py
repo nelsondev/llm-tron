@@ -41,6 +41,23 @@ class OptimizationTest(unittest.TestCase):
         self.assertEqual(group['study']['state'],'cancelled'); self.assertEqual(group['trials'][1]['status'],'cancelled')
         optimization.schedule(db); self.assertEqual(len(optimization.details(db,1,sid)['trials']),2)
 
+    def test_optuna_suggests_integer_step_budgets(self):
+        db=self.db
+        data={'trial_limit':2,'space':{'steps':[50,75]}}
+        sid=optimization.create(db,1,1,'step study',data)
+        optimization.start(db,1,sid); optimization.schedule(db)
+        trial=optimization.details(db,1,sid)['trials'][0]
+        self.assertIsInstance(trial['params']['steps'],int)
+        self.assertGreaterEqual(trial['params']['steps'],50)
+        self.assertLessEqual(trial['params']['steps'],75)
+        self.assertEqual(trial['config']['steps'],trial['params']['steps'])
+        config=json.loads(db.execute('SELECT config FROM runs WHERE id=1').fetchone()[0]);config['budget_mode']='epochs'
+        db.execute('UPDATE runs SET config=? WHERE id=1',(canonical(config),))
+        with self.assertRaisesRegex(ValueError,'step-based'):
+            optimization.create(db,1,1,'invalid epoch study',data)
+        with self.assertRaises(ValueError):
+            optimization.create(db,1,1,'bad range',{'trial_limit':2,'space':{'steps':[1.5,100]}})
+
     def test_rejects_bad_search_ranges_and_missing_validation(self):
         for data in ({'trial_limit':0,'space':self.data['space']},{'trial_limit':2,'space':{'learning_rate':[0,.1]}},{'trial_limit':2,'space':{'lora_rank':[4.5,16]}}):
             with self.assertRaises(ValueError): optimization.create(self.db,1,1,'study',data)

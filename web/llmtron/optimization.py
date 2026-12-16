@@ -29,17 +29,19 @@ def create(db, project_id, source_id, name, data):
     limit, space = data.get('trial_limit'), data.get('space')
     if type(limit) is not int or not 2 <= limit <= 96:
         raise ValueError('Choose between 2 and 96 trials')
-    if not isinstance(space, dict) or not space or set(space) - {'learning_rate', 'lora_rank', 'lora_dropout', 'weight_decay'}:
+    if not isinstance(space, dict) or not space or set(space) - {'steps', 'learning_rate', 'lora_rank', 'lora_dropout', 'weight_decay'}:
         raise ValueError('Choose at least one supported optimization parameter')
-    bounds = {'learning_rate': (0.000001, 0.001), 'lora_rank': (1, 64), 'lora_dropout': (0, .5), 'weight_decay': (0, 1)}
+    bounds = {'steps': (1, 10000), 'learning_rate': (0.000001, 0.001), 'lora_rank': (1, 64), 'lora_dropout': (0, .5), 'weight_decay': (0, 1)}
     normalized = {}
     for key, values in space.items():
         if not isinstance(values, list) or len(values) != 2 or any(type(x) not in (int, float) or not math.isfinite(x) for x in values):
             raise ValueError(f'Invalid range for {key}')
         low, high = values
-        if low < bounds[key][0] or high > bounds[key][1] or low >= high or (key == 'lora_rank' and any(type(x) is not int for x in values)):
+        if low < bounds[key][0] or high > bounds[key][1] or low >= high or (key in ('steps', 'lora_rank') and any(type(x) is not int for x in values)):
             raise ValueError(f'Invalid range for {key}')
         normalized[key] = [low, high]
+    if 'steps' in normalized and json.loads(source['config']).get('budget_mode') == 'epochs':
+        raise ValueError('Choose step-based training to optimize training steps')
     if json.loads(source['config']).get('settings_version') != 2:
         raise ValueError('Optimization requires the new training settings')
     if not db.execute("SELECT 1 FROM version_examples WHERE version_id=? AND split='valid'", (source['version_id'],)).fetchone():
@@ -104,14 +106,14 @@ def schedule(db):
         import optuna
         optuna.logging.set_verbosity(optuna.logging.WARNING)
         space = group['study']['search_space']
-        distributions = {key: (optuna.distributions.IntDistribution(*limits) if key == 'lora_rank' else optuna.distributions.FloatDistribution(*limits, log=(key == 'learning_rate'))) for key, limits in space.items()}
+        distributions = {key: (optuna.distributions.IntDistribution(*limits) if key in ('steps', 'lora_rank') else optuna.distributions.FloatDistribution(*limits, log=(key == 'learning_rate'))) for key, limits in space.items()}
         sampler = optuna.samplers.TPESampler(seed=study['id'] * 1000 + len(trials), n_startup_trials=5)
         opt = optuna.create_study(direction='minimize', sampler=sampler)
         for trial in trials:
             if trial['validation_loss'] is not None:
                 opt.add_trial(optuna.trial.create_trial(params=trial['params'], distributions=distributions, value=trial['validation_loss']))
         sample = opt.ask()
-        params = {key: (sample.suggest_int(key, *limits) if key == 'lora_rank' else sample.suggest_float(key, *limits, log=(key == 'learning_rate'))) for key, limits in space.items()}
+        params = {key: (sample.suggest_int(key, *limits) if key in ('steps', 'lora_rank') else sample.suggest_float(key, *limits, log=(key == 'learning_rate'))) for key, limits in space.items()}
         source = db.execute('SELECT * FROM runs WHERE id=?', (study['source_run_id'],)).fetchone()
         config = json.loads(source['config']); config.update(params)
         number = len(trials) + 1
