@@ -1,4 +1,5 @@
 import importlib.util
+import io
 import os
 import tempfile
 import unittest
@@ -57,6 +58,44 @@ class WorkerResilienceTest(unittest.TestCase):
         kill.assert_not_called()
         self.assertFalse(self.runner.ACTIVE.exists())
 
+    def test_training_logs_are_batched_and_replayed_safely(self):
+        root = Path(self.tmp.name)
+        (root/'train.py').write_text('for i in range(250): print(f"step-{i}", flush=True)\n')
+        calls = []
+        failed = False
+        def post(path, payload):
+            nonlocal failed
+            if path.endswith('/event'):
+                calls.append(payload['events'])
+                if not failed:
+                    failed = True
+                    raise TimeoutError('response lost')
+            return {'state':'running'} if path.endswith('/status') else {'ok':True}
+        job = {'attempt_id':1,'lease':'lease','run':{'base_model':'example/model'},'dataset':[]}
+        with patch.object(self.runner, 'WORKER_DIR', root), patch.object(self.runner, 'post', side_effect=post), patch.object(self.runner, 'heartbeat'), patch.object(self.runner, 'upload_artifacts'):
+            self.runner.execute(job)
+        self.assertEqual(calls[0],calls[1])
+        events = [item for batch in calls[1:] for item in batch]
+        self.assertEqual(len(events),250)
+        self.assertEqual(len({item['event_key'] for item in events}),250)
+        self.assertLess(len(calls),10)
+
+    def test_new_worker_falls_back_when_app_does_not_support_batches(self):
+        root = Path(self.tmp.name)
+        (root/'train.py').write_text('for i in range(5): print(f"step-{i}", flush=True)\n')
+        calls = []
+        def post(path, payload):
+            if path.endswith('/event'):
+                calls.append(payload.copy())
+                if 'events' in payload:
+                    raise urllib.error.HTTPError(path,400,'bad request',{},io.BytesIO(b'{"error":"Invalid event message"}'))
+            return {'state':'running'} if path.endswith('/status') else {'ok':True}
+        job = {'attempt_id':1,'lease':'lease','run':{'base_model':'example/model'},'dataset':[]}
+        with patch.object(self.runner, 'WORKER_DIR', root), patch.object(self.runner, 'post', side_effect=post), patch.object(self.runner, 'heartbeat'), patch.object(self.runner, 'upload_artifacts'):
+            self.runner.execute(job)
+        self.assertEqual(sum('events' in call for call in calls),1)
+        self.assertEqual([call['message'] for call in calls if 'message' in call], [f'step-{i}' for i in range(5)])
+
     def test_authorization_errors_are_not_retried(self):
         failure = urllib.error.HTTPError('http://example.invalid', 403, 'forbidden', {}, None)
         with patch.object(self.runner, 'post', side_effect=failure) as post, patch.object(self.runner.time, 'sleep') as sleep:
@@ -84,3 +123,9 @@ class WorkerResilienceTest(unittest.TestCase):
             jobs.append_event(db,attempt,'lease','legacy')
             jobs.append_event(db,attempt,'lease','legacy')
             self.assertEqual(db.execute('SELECT count(*) FROM job_events WHERE attempt_id=?',(attempt,)).fetchone()[0], 3)
+            batch=[{'message':'a','event_key':'b'*32},{'message':'b','event_key':'c'*32}]
+            jobs.append_events(db,attempt,'lease',batch)
+            jobs.append_events(db,attempt,'lease',batch)
+            self.assertEqual(db.execute('SELECT count(*) FROM job_events WHERE attempt_id=?',(attempt,)).fetchone()[0], 5)
+            with self.assertRaises(ValueError): jobs.append_events(db,attempt,'lease',[{'message':'valid'}, {'message':''}])
+            self.assertEqual(db.execute('SELECT count(*) FROM job_events WHERE attempt_id=?',(attempt,)).fetchone()[0], 5)

@@ -24,6 +24,8 @@ def install(db):
     if 'event_key' not in {r['name'] for r in db.execute('PRAGMA table_info(job_events)')}:
         db.execute('ALTER TABLE job_events ADD COLUMN event_key TEXT')
     db.execute('CREATE UNIQUE INDEX IF NOT EXISTS job_events_idempotency ON job_events(attempt_id,event_key) WHERE event_key IS NOT NULL')
+    db.execute('CREATE INDEX IF NOT EXISTS job_events_attempt_order ON job_events(attempt_id,id)')
+    db.execute("""CREATE INDEX IF NOT EXISTS job_events_validation ON job_events(attempt_id,id) WHERE kind='log' AND instr(message, '"validation_loss"') > 0""")
 
 
 def queue_run(db, project_id, run_id):
@@ -144,13 +146,25 @@ def attempt_status(db, attempt_id, lease):
     return row['state']
 
 
-def append_event(db, attempt_id, lease, message, event_key=None):
+def append_events(db, attempt_id, lease, events):
+    """Append a bounded, replay-safe batch under one lease check and transaction."""
+    if not isinstance(events, list) or not 1 <= len(events) <= 100:
+        raise ValueError('Provide 1 to 100 events')
+    validated = []
+    for event in events:
+        if not isinstance(event, dict):
+            raise ValueError('Invalid event')
+        message, event_key = event.get('message'), event.get('event_key')
+        if not isinstance(message, str) or not 1 <= len(message) <= 4000:
+            raise ValueError('Invalid event message')
+        if event_key is not None and (not isinstance(event_key, str) or len(event_key) != 32 or any(c not in '0123456789abcdef' for c in event_key)):
+            raise ValueError('Invalid event key')
+        validated.append((attempt_id, 'log', message, event_key))
     state = attempt_status(db, attempt_id, lease)
     if state not in ('preparing', 'running', 'cancelling'):
         raise JobConflict('Job is no longer active')
-    if not isinstance(message, str) or not 1 <= len(message) <= 4000:
-        raise ValueError('Invalid event message')
-    if event_key is not None and (not isinstance(event_key, str) or len(event_key) != 32 or any(c not in '0123456789abcdef' for c in event_key)):
-        raise ValueError('Invalid event key')
-    db.execute('INSERT OR IGNORE INTO job_events (attempt_id,kind,message,event_key) VALUES (?, ?, ?, ?)', (attempt_id, 'log', message, event_key))
-    db.execute('UPDATE job_attempts SET updated_at=CURRENT_TIMESTAMP WHERE id=?', (attempt_id,))
+    db.executemany('INSERT OR IGNORE INTO job_events (attempt_id,kind,message,event_key) VALUES (?, ?, ?, ?)', validated)
+
+
+def append_event(db, attempt_id, lease, message, event_key=None):
+    append_events(db, attempt_id, lease, [{'message':message, 'event_key':event_key}])

@@ -333,7 +333,10 @@ def handler_for(db_path):
                                 raise ValueError('Existing artifact differs')
                             db.execute('INSERT OR IGNORE INTO job_artifacts (attempt_id,name,sha256,size) VALUES (?,?,?,?)', (attempt_id, name, sha, len(content)))
                         elif action == 'event':
-                            jobs.append_event(db, attempt_id, data.get('lease'), data.get('message'), data.get('event_key'))
+                            if 'events' in data:
+                                jobs.append_events(db, attempt_id, data.get('lease'), data['events'])
+                            else:
+                                jobs.append_event(db, attempt_id, data.get('lease'), data.get('message'), data.get('event_key'))
                         else:
                             jobs.update_attempt(db, attempt_id, data.get('lease'), data.get('state'), data.get('message', ''))
                         db.commit()

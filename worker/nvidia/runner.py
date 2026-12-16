@@ -65,7 +65,7 @@ def heartbeat():
 
 
 def report(attempt, lease, action, **kwargs):
-    if action == 'event':
+    if action == 'event' and 'events' not in kwargs:
         kwargs.setdefault('event_key', secrets.token_hex(16))
     return retry_post(f'/api/v1/worker/jobs/{attempt}/{action}', {'lease': lease, **kwargs})
 
@@ -154,23 +154,44 @@ def execute(job):
     next_artifact_scan = time.monotonic() + 5
     uploaded = set()
     cancelling = False
+    batch_supported = True
     try:
-        while process.poll() is None or not lines.empty():
-            while not lines.empty():
-                line = lines.get_nowait()
+        def flush_lines():
+            nonlocal batch_supported
+            batch = []
+            while len(batch) < 100:
+                try:
+                    line = lines.get_nowait()
+                except queue.Empty:
+                    break
                 if line:
-                    report(attempt, lease, 'event', message=line)
-            if process.poll() is not None:
-                break
-            state = report(attempt, lease, 'status')['state']
-            if state not in ('preparing', 'running', 'cancelling'):
-                raise RuntimeError(f'Job lease is no longer active ({state})')
+                    batch.append({'message':line, 'event_key':secrets.token_hex(16)})
+            if not batch:
+                return
+            if batch_supported:
+                try:
+                    report(attempt, lease, 'event', events=batch)
+                    return
+                except urllib.error.HTTPError as exc:
+                    if exc.code != 400:
+                        raise
+                    try:
+                        error = json.loads(exc.read()).get('error')
+                    except (ValueError, AttributeError):
+                        raise exc
+                    if error != 'Invalid event message':
+                        raise
+                    batch_supported = False
+            for event in batch:
+                report(attempt, lease, 'event', **event)
+
+        while process.poll() is None or reader.is_alive() or not lines.empty():
             if time.monotonic() >= next_heartbeat:
                 heartbeat()
                 next_heartbeat = time.monotonic() + 25
-            if time.monotonic() >= next_artifact_scan:
-                upload_artifacts(attempt, lease, job_dir, uploaded=uploaded)
-                next_artifact_scan = time.monotonic() + 5
+            state = report(attempt, lease, 'status')['state']
+            if state not in ('preparing', 'running', 'cancelling'):
+                raise RuntimeError(f'Job lease is no longer active ({state})')
             if state == 'cancelling':
                 cancelling = True
                 try:
@@ -181,14 +202,19 @@ def execute(job):
                     process.wait(timeout=15)
                 except subprocess.TimeoutExpired:
                     os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
                 break
-            time.sleep(2)
+            flush_lines()
+            if time.monotonic() >= next_artifact_scan:
+                upload_artifacts(attempt, lease, job_dir, uploaded=uploaded)
+                next_artifact_scan = time.monotonic() + 5
+            if process.poll() is not None and not reader.is_alive() and lines.empty():
+                break
+            time.sleep(0.05 if not lines.empty() else 2)
         code = process.wait()
         reader.join(timeout=5)
         while not lines.empty():
-            line = lines.get_nowait()
-            if line:
-                report(attempt, lease, 'event', message=line)
+            flush_lines()
         if report(attempt, lease, 'status')['state'] == 'cancelling':
             cancelling = True
         final = 'cancelled' if cancelling else 'completed' if code == 0 else 'failed'
@@ -207,6 +233,10 @@ def execute(job):
                 os.killpg(process.pid, signal.SIGKILL)
                 process.wait()
         raise
+    finally:
+        reader.join(timeout=5)
+        if not reader.is_alive():
+            process.stdout.close()
 
 
 def main():
