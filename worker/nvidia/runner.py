@@ -3,6 +3,7 @@ import json
 import base64
 import os
 import queue
+import secrets
 import signal
 import ssl
 import subprocess
@@ -10,6 +11,7 @@ import sys
 import threading
 import time
 import urllib.request
+import urllib.error
 from pathlib import Path
 
 BASE = os.environ['LLM_TRON_URL'].rstrip('/')
@@ -30,15 +32,42 @@ def post(path, value):
         return json.load(response)
 
 
+def retry_post(path, value, max_elapsed=120):
+    """Retry transient transport failures without abandoning the running child.
+
+    The bounded window stays below the server's five-minute lease expiry.
+    Do not use this for claims: a lost claim response cannot be safely replayed.
+    """
+    deadline = time.monotonic() + max_elapsed
+    delay = 1
+    while True:
+        try:
+            return post(path, value)
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (408, 429, 500, 502, 503, 504):
+                raise
+            error = exc
+        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+            error = exc
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise error
+        print(f'Worker connection interrupted ({type(error).__name__}); retrying.', flush=True)
+        time.sleep(min(delay, remaining))
+        delay = min(delay * 2, 10)
+
+
 def heartbeat():
     from device import gpu_cards
     backend, cards = gpu_cards()
-    post('/api/v1/worker/heartbeat', {'name': NAME, 'details': {'gpus': cards, 'backend': backend, 'training_supported': bool(cards), 'capabilities':['inference_tasks_v1','dynamic_model_v1'], 'max_seq_length':3072}})
+    retry_post('/api/v1/worker/heartbeat', {'name': NAME, 'details': {'gpus': cards, 'backend': backend, 'training_supported': bool(cards), 'capabilities':['inference_tasks_v1','dynamic_model_v1'], 'max_seq_length':3072}})
     return cards
 
 
 def report(attempt, lease, action, **kwargs):
-    return post(f'/api/v1/worker/jobs/{attempt}/{action}', {'lease': lease, **kwargs})
+    if action == 'event':
+        kwargs.setdefault('event_key', secrets.token_hex(16))
+    return retry_post(f'/api/v1/worker/jobs/{attempt}/{action}', {'lease': lease, **kwargs})
 
 
 def upload_artifacts(attempt, lease, directory, require_adapter=False, uploaded=None):
@@ -134,6 +163,8 @@ def execute(job):
             if process.poll() is not None:
                 break
             state = report(attempt, lease, 'status')['state']
+            if state not in ('preparing', 'running', 'cancelling'):
+                raise RuntimeError(f'Job lease is no longer active ({state})')
             if time.monotonic() >= next_heartbeat:
                 heartbeat()
                 next_heartbeat = time.monotonic() + 25
@@ -190,7 +221,7 @@ def main():
             task_active = WORK / 'active-task.json'
             if task_active.exists():
                 old=json.loads(task_active.read_text())
-                post(f"/api/v1/worker/tasks/{old['id']}/update",{'lease':old['lease'],'state':'interrupted','error':'Worker restarted during task'})
+                retry_post(f"/api/v1/worker/tasks/{old['id']}/update",{'lease':old['lease'],'state':'interrupted','error':'Worker restarted during task'})
                 task_active.unlink()
             cards = heartbeat()
             recover()
@@ -225,7 +256,9 @@ def main():
                                 if line.startswith('LLM_TRON_PROGRESS '):
                                     try: progress=json.loads(line[len('LLM_TRON_PROGRESS '):])
                                     except ValueError: pass
-                            response=post(f"/api/v1/worker/tasks/{task['id']}/update",{'lease':task['lease'],'state':'running','progress':progress})
+                            response=retry_post(f"/api/v1/worker/tasks/{task['id']}/update",{'lease':task['lease'],'state':'running','progress':progress})
+                            if response.get('state') not in ('running', 'cancelling'):
+                                raise RuntimeError(f"Task lease is no longer active ({response.get('state')})")
                             if response.get('state')=='cancelling':
                                 cancelling=True
                                 try: os.killpg(process.pid,signal.SIGTERM)
@@ -241,7 +274,7 @@ def main():
                             except subprocess.TimeoutExpired: process.kill();process.wait()
                         log.close()
                     result=json.loads(out.read_text()) if process.returncode==0 and not cancelling else None
-                    post(f"/api/v1/worker/tasks/{task['id']}/update",{'lease':task['lease'],'state':'cancelled' if cancelling else 'completed' if process.returncode==0 else 'failed','result':result,'error':output if process.returncode and not cancelling else ''})
+                    retry_post(f"/api/v1/worker/tasks/{task['id']}/update",{'lease':task['lease'],'state':'cancelled' if cancelling else 'completed' if process.returncode==0 else 'failed','result':result,'error':output if process.returncode and not cancelling else ''})
                     task_active.unlink()
         except Exception as exc:
             print(f'Worker error: {type(exc).__name__}: {exc}', flush=True)

@@ -21,6 +21,9 @@ def install(db):
     db.execute('''CREATE TABLE IF NOT EXISTS job_events (
         id INTEGER PRIMARY KEY, attempt_id INTEGER NOT NULL REFERENCES job_attempts(id),
         kind TEXT NOT NULL, message TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
+    if 'event_key' not in {r['name'] for r in db.execute('PRAGMA table_info(job_events)')}:
+        db.execute('ALTER TABLE job_events ADD COLUMN event_key TEXT')
+    db.execute('CREATE UNIQUE INDEX IF NOT EXISTS job_events_idempotency ON job_events(attempt_id,event_key) WHERE event_key IS NOT NULL')
 
 
 def queue_run(db, project_id, run_id):
@@ -141,11 +144,13 @@ def attempt_status(db, attempt_id, lease):
     return row['state']
 
 
-def append_event(db, attempt_id, lease, message):
+def append_event(db, attempt_id, lease, message, event_key=None):
     state = attempt_status(db, attempt_id, lease)
     if state not in ('preparing', 'running', 'cancelling'):
         raise JobConflict('Job is no longer active')
     if not isinstance(message, str) or not 1 <= len(message) <= 4000:
         raise ValueError('Invalid event message')
-    db.execute('INSERT INTO job_events (attempt_id,kind,message) VALUES (?, ?, ?)', (attempt_id, 'log', message))
+    if event_key is not None and (not isinstance(event_key, str) or len(event_key) != 32 or any(c not in '0123456789abcdef' for c in event_key)):
+        raise ValueError('Invalid event key')
+    db.execute('INSERT OR IGNORE INTO job_events (attempt_id,kind,message,event_key) VALUES (?, ?, ?, ?)', (attempt_id, 'log', message, event_key))
     db.execute('UPDATE job_attempts SET updated_at=CURRENT_TIMESTAMP WHERE id=?', (attempt_id,))
