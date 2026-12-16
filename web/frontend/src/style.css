@@ -465,8 +465,6 @@ input[type=checkbox], input[type=radio], input[type=range] { accent-color:var(--
 .worker-setup__note strong { color:#e3dfea; }
 .worker-setup__hint { margin-top:7px; color:#aaa3b3; font-size:12px; line-height:1.5; }
 .worker-setup__error { color:#fca5a5; font-size:12px; line-height:1.5; }
-.worker-setup__candidate { display:flex; gap:12px; padding:14px; border:1px solid #3b5a67; background:#1a2930; font-size:13px; }
-.worker-setup__candidate p { margin-top:4px; color:#aaaeb8; font-size:12px; line-height:1.5; }
 .worker-setup__actions { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:10px; padding-top:18px; border-top:1px solid var(--ui-rule); }
 .worker-setup__status { align-items:center; padding:22px 8px; text-align:center; }
 .worker-setup__status .worker-setup__description { max-width:360px; margin-top:-8px; }
