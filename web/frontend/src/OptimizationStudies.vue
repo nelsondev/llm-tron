@@ -4,7 +4,11 @@ import StandardDialog from './StandardDialog.vue'
 import WorkspaceCard from './ui/WorkspaceCard.vue'
 import UiBadge from './ui/UiBadge.vue'
 import UiButton from './ui/UiButton.vue'
-const props=defineProps({projectId:[String,Number], api:Function, refreshKey:Number, canTrain:Boolean, confirmRemoval:Function})
+import CardHeading from './ui/CardHeading.vue'
+import PopoverMenu from './PopoverMenu.vue'
+import MenuItem from './ui/MenuItem.vue'
+import { EyeIcon, TrashIcon } from '@heroicons/vue/24/outline'
+const props=defineProps({projectId:[String,Number], api:Function, refreshKey:Number, canTrain:Boolean, confirmRemoval:Function, view:{type:String,default:'grid'}})
 const emit=defineEmits(['view-run','error','count','changed'])
 const studies=ref([]), busy=ref(null), selectedId=ref(null)
 const selected=computed(()=>studies.value.find(g=>g.study.id===selectedId.value))
@@ -16,20 +20,20 @@ const active=t=>['queued','preparing','running','cancelling'].includes(t.status)
 let timer, generation=0
 async function load(){ const id=props.projectId, token=++generation; if(!id){studies.value=[];emit('count',0);return} try { const data=await props.api(`/projects/${id}/optimizations`); if(token===generation) { studies.value=data.studies; emit('count',data.studies.length) } } catch(e){ if(token===generation) emit('error',e.message) } }
 async function action(group,what){ busy.value=group.study.id;try {await props.api(`/projects/${props.projectId}/optimizations/${group.study.id}/${what}`,{method:'POST',body:'{}'});await load()}catch(e){emit('error',e.message)}finally{busy.value=null} }
-async function remove(group){ if(!await props.confirmRemoval(group.study.name,'This study will be removed. Its runs and artifacts will remain available.')) return; busy.value=group.study.id;try {await props.api(`/projects/${props.projectId}/optimizations/${group.study.id}`,{method:'DELETE'});selectedId.value=null;await load();emit('changed')}catch(e){emit('error',e.message)}finally{busy.value=null} }
+async function remove(group){ if(!await props.confirmRemoval(group.study.name,'This study and its generated runs will be removed from the training list. Their saved data and artifacts are retained.')) return; busy.value=group.study.id;try {await props.api(`/projects/${props.projectId}/optimizations/${group.study.id}`,{method:'DELETE'});selectedId.value=null;await load();emit('changed')}catch(e){emit('error',e.message)}finally{busy.value=null} }
 function openRun(id){selectedId.value=null;emit('view-run',id)}
 watch(()=>[props.projectId,props.refreshKey],()=>{selectedId.value=null;load()})
 onMounted(()=>{load();timer=setInterval(load,15000)})
 onBeforeUnmount(()=>{generation++;clearInterval(timer)})
 </script>
 <template>
-  <div v-if="studies.length" class="mb-3 grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-    <WorkspaceCard v-for="g in studies" :key="g.study.id" class="clickable-card workspace-card--grid" role="button" tabindex="0" :aria-label="`View optimization ${g.study.name}`" @click="selectedId=g.study.id" @keydown.enter.self.prevent="selectedId=g.study.id" @keydown.space.self.prevent="selectedId=g.study.id">
-      <div class="workspace-card__body"><div class="flex items-start justify-between gap-3"><div class="min-w-0"><p class="eyebrow">OPTUNA STUDY</p><h3 class="mt-2 break-words text-sm font-semibold">{{ g.study.name }}</h3></div><UiBadge>{{ g.study.state }}</UiBadge></div>
+  <div v-if="studies.length" class="mb-3" :class="view==='grid' ? 'grid gap-3 md:grid-cols-2 xl:grid-cols-3' : 'space-y-3'">
+    <WorkspaceCard v-for="g in studies" :key="g.study.id" class="clickable-card" :class="view==='grid' ? 'workspace-card--grid' : ''" role="button" tabindex="0" :aria-label="`View optimization ${g.study.name}`" @click="!$event.target.closest('button, a') && (selectedId=g.study.id)" @keydown.enter.self.prevent="selectedId=g.study.id" @keydown.space.self.prevent="selectedId=g.study.id">
+      <div class="workspace-card__body"><CardHeading><h3 class="break-words text-[15px] font-bold">{{ g.study.name }}</h3><UiBadge class="bg-[#2c2934] text-[#a7a2b2]">{{ g.study.state }}</UiBadge></CardHeading><p class="mt-2 text-xs text-[#a39cab]">Optuna study · validation loss</p>
         <div class="card-metrics mt-4"><div><span>Trials</span><strong>{{ g.trials.length }} / {{ g.study.trial_limit }}</strong></div><div><span>Best loss</span><strong>{{ best(g)?.validation_loss?.toFixed(4) ?? '—' }}</strong></div><div><span>Pruned</span><strong>{{ g.trials.filter(t=>t.display_status==='pruned').length }}</strong></div></div>
         <div class="mt-3 h-1.5 overflow-hidden rounded-full bg-[#393543]"><div class="h-full rounded-full bg-[#74b9e5]" :style="{width:`${100*g.trials.filter(t=>!active(t)).length/g.study.trial_limit}%`}"></div></div>
         <p class="mt-3 text-xs text-[#aaa3b3]">{{ g.trials.find(active) ? `Trial ${g.trials.find(active).number} · ${g.trials.find(active).display_status}` : g.study.state==='draft' ? 'Ready to start' : `${g.trials.filter(t=>t.status==='completed').length} completed` }}</p>
-      </div><div class="workspace-card__actions"><span class="mr-auto text-xs text-[#9992a0]">Validation loss · lower is better</span><span class="text-xs text-violet-300">View study →</span></div>
+      </div><div class="workspace-card__actions"><span class="mr-auto text-xs text-[#9992a0]">Validation loss · lower is better</span><PopoverMenu :label="`Actions for ${g.study.name}`"><template #default="{close}"><MenuItem @click="close();selectedId=g.study.id"><EyeIcon class="h-4 w-4"/> View study</MenuItem><MenuItem class="text-red-300" :disabled="!!busy || g.study.state==='running' || g.trials.some(active)" @click="close();remove(g)"><TrashIcon class="h-4 w-4"/> Remove study</MenuItem></template></PopoverMenu></div>
     </WorkspaceCard>
   </div>
   <StandardDialog v-if="selected" :title="selected.study.name" eyebrow="OPTUNA STUDY" wide @close="selectedId=null">

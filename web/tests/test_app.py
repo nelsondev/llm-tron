@@ -211,6 +211,18 @@ class ProjectAPITest(unittest.TestCase):
             listed=self.request('GET',base+'/runs')[1]['runs'];self.assertEqual(listed[0]['optimization_id'],sid)
             self.assertEqual(self.request('POST',base+f'/optimizations/{sid}/cancel',{})[0],200)
             self.assertEqual(self.request('POST',f"/api/v1/worker/jobs/{job['attempt_id']}/status",{'lease':job['lease']},authorization=auth)[1]['state'],'cancelling')
+            self.assertEqual(self.request('DELETE',base+f'/optimizations/{sid}')[0],400)
+            self.assertEqual(self.request('POST',f"/api/v1/worker/jobs/{job['attempt_id']}/update",{'lease':job['lease'],'state':'cancelled'},authorization=auth)[0],200)
+            trial_id=job['run']['id']
+            with database(Path(self.tmp.name)/'data.sqlite3') as db:
+                db.execute("INSERT INTO job_artifacts(attempt_id,name,sha256,size) VALUES (?,'adapter/adapter_model.safetensors','hash',1)",(job['attempt_id'],))
+                other=db.execute("INSERT INTO runs(project_id,version_id,name,base_model,config,status) VALUES (?,?, 'independent','model','{}','draft')",(project['id'],version['id'])).lastrowid
+            self.assertEqual(self.request('DELETE',base+f'/optimizations/{sid}')[0],200)
+            visible=self.request('GET',base+'/runs')[1]['runs']
+            self.assertEqual([r['id'] for r in visible],[other])
+            with database(Path(self.tmp.name)/'data.sqlite3') as db:
+                self.assertIsNotNone(db.execute('SELECT deleted_at FROM runs WHERE id=?',(trial_id,)).fetchone()[0])
+                self.assertEqual(db.execute('SELECT count(*) FROM job_artifacts WHERE attempt_id=?',(job['attempt_id'],)).fetchone()[0],1)
 
     def test_advanced_run_is_capability_gated_and_prunes_only_its_old_checkpoints(self):
         with patch.dict(os.environ, {'LLM_TRON_WORKER_TOKEN':'worker','LLM_TRON_TRAINING_ENABLED':'1'}):

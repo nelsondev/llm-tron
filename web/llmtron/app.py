@@ -423,9 +423,11 @@ def handler_for(db_path):
                         (optimization.start if action == 'start' else optimization.cancel)(db, pid, sid)
                         db.commit(); return self.send_json(200, optimization.details(db, pid, sid))
                     if method == 'DELETE' and sid and not action:
+                        db.commit(); db.execute('BEGIN IMMEDIATE')
                         group = optimization.details(db, pid, sid)
                         if group['study']['state'] == 'running' or any(t['status'] in ('queued','preparing','running','cancelling') for t in group['trials']):
                             raise ValueError('Cancel the study and wait for its trial to stop before removing it')
+                        db.execute('UPDATE runs SET deleted_at=COALESCE(deleted_at,CURRENT_TIMESTAMP) WHERE project_id=? AND id IN (SELECT run_id FROM optimization_trials WHERE study_id=?)', (pid,sid))
                         db.execute('UPDATE optimization_studies SET deleted_at=CURRENT_TIMESTAMP WHERE id=?', (sid,)); db.commit()
                         return self.send_json(200, {'ok': True})
                     raise LookupError('Not found')
