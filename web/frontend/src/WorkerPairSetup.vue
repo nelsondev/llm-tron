@@ -2,6 +2,7 @@
 import { computed, ref, watch } from 'vue'
 import { ClipboardDocumentIcon, CheckCircleIcon } from '@heroicons/vue/24/outline'
 import { copyText } from './copy-text.js'
+import StepProgress from './ui/StepProgress.vue'
 const props=defineProps({origin:{type:String,required:true},request:{type:Function,required:true},online:Boolean,workerName:{type:String,default:''},onboarding:Boolean})
 const emit=defineEmits(['legacy','done'])
 const step=ref(props.online ? 4 : 1)
@@ -11,8 +12,7 @@ const address=ref(props.origin)
 const appUrl=computed(()=>{try{const url=new URL(address.value.trim());return ['http:','https:'].includes(url.protocol) && !url.username && !url.password && url.pathname==='/' && !url.search && !url.hash ? url.origin : ''}catch{return ''}})
 const isLoopback=computed(()=>{try{return ['localhost','127.0.0.1','[::1]'].includes(new URL(appUrl.value).hostname)}catch{return false}})
 const command=computed(()=>`docker run -d --pull always --name llm-tron-worker --restart unless-stopped --gpus all -e LLM_TRON_URL='${appUrl.value}' -v llm-tron-worker:/work ghcr.io/nelsondev/llm-tron/worker:v1.0`)
-const steps=['Start worker','Pair worker','Connected']
-const activeStep=computed(()=>step.value===1?0:step.value===2?1:2)
+const activeStep=computed(()=>step.value===1?1:step.value===2?2:3)
 watch(()=>props.online,online=>{if(online && (step.value===3 || props.onboarding))step.value=4})
 async function copy(value) {try{await copyText(value);notice.value='Copied to clipboard'}catch{notice.value='Copy unavailable; select the text manually.'}}
 async function approve(){if(normalized.value.length!==8)return;busy.value=true;error.value='';const pairingCode=normalized.value;try{await props.request('/settings/worker-requests/approve',{method:'POST',body:JSON.stringify({code:pairingCode})});step.value=3}catch(e){error.value=e.message}finally{busy.value=false}}
@@ -21,9 +21,7 @@ function back(){notice.value='';error.value='';step.value=1}
 </script>
 <template>
   <div class="worker-setup">
-    <ol class="worker-setup__steps" aria-label="Worker setup progress">
-      <li v-for="(label,index) in steps" :key="label" :class="{'is-current':index===activeStep,'is-done':index<activeStep}"><span>{{ index < activeStep ? '✓' : index + 1 }}</span>{{ label }}</li>
-    </ol>
+    <StepProgress :step="activeStep" :total="3" label="Worker setup steps"/>
     <div v-if="step===1" class="worker-setup__body">
       <div><h2 class="worker-setup__title">Start your GPU worker</h2><p class="worker-setup__description">Run the worker on your GPU machine. It connects to this app and waits for your approval.</p></div>
       <p v-if="online" class="pairing-warning">A worker is already online. Stop it and wait until it shows offline before connecting another.</p>
