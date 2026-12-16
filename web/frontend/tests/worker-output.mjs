@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { formatWorkerEvent, workerOutput, compactWorkerEvent, compactWorkerOutput, workerTerminalStats, terminalBar } from '../src/worker-output.js'
+import { formatWorkerEvent, workerOutput, compactWorkerEvent, compactWorkerOutput, workerTerminalStats } from '../src/worker-output.js'
 assert.equal(formatWorkerEvent('{"step":2,"loss":0.5}'),'step 2 · loss 0.5')
 assert.equal(formatWorkerEvent('worker output'),'worker output')
 assert.equal(formatWorkerEvent('{"step":1,"loss":0.5,"gpu_peak_bytes":1048576,"gpu_reserved_peak_bytes":2097152,"gpu_device_used_bytes":3145728}'),'step 1 · loss 0.5 · peak tensors 1 MiB · peak reserved 2 MiB · runtime used 3 MiB')
@@ -22,7 +22,4 @@ assert.deepEqual(compactWorkerOutput({state:'offline',activity:{type:'training',
 const stats=workerTerminalStats({state:'online',details:{gpus:[{memory_used_mib:2048,memory_total_mib:8192}]},activity:{type:'training',steps:100,events:['not json','{"step":50,"loss":0.5}']}})
 assert.equal(stats.steps.percent,50)
 assert.equal(stats.vmem.percent,25)
-assert.equal(terminalBar(stats.steps.percent),'[=====     ] 50%')
-assert.equal(terminalBar(stats.vmem.percent),'[===       ] 25%')
-assert.equal(terminalBar(undefined),'[          ] --')
 assert.equal(workerTerminalStats({state:'online',details:{gpus:[{memory_estimate:true,memory_total_mib:8192,memory_used_mib:0}]}}).vmem,null)

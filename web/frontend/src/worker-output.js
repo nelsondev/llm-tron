@@ -69,9 +69,3 @@ export function workerTerminalStats(worker) {
     ? {used,total,percent:Math.max(0,Math.min(100,Math.round(used/total*100)))} : null
   return {steps,vmem}
 }
-
-export function terminalBar(percent, width=10) {
-  const known=Number.isFinite(percent)
-  const amount=known ? Math.round(Math.max(0,Math.min(100,percent))*width/100) : 0
-  return `[${'='.repeat(amount)}${' '.repeat(width-amount)}] ${known ? `${Math.round(Math.max(0,Math.min(100,percent)))}%` : '--'}`
-}
