@@ -39,3 +39,13 @@ def peak_memory():
     if selected == 'xpu':
         return torch.xpu.max_memory_allocated()
     raise RuntimeError(f'Unsupported device: {selected}')
+
+
+def model_dtype(config, device):
+    """Gemma 3 needs bfloat16 to avoid FP16 numerical overflow."""
+    if getattr(config, 'model_type', '') != 'gemma3_text':
+        return torch.float16
+    api = torch.cuda if device == 'cuda' else getattr(torch, 'xpu', None)
+    if not api or not getattr(api, 'is_bf16_supported', lambda: False)():
+        raise RuntimeError('Gemma 3 requires a GPU and PyTorch backend with bfloat16 support')
+    return torch.bfloat16

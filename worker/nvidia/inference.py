@@ -5,13 +5,14 @@ from pathlib import Path
 
 def main(job_path, result_path):
     import torch
-    from device import device_name, peak_memory
-    from transformers import AutoTokenizer, AutoModelForCausalLM
+    from device import device_name, peak_memory, model_dtype
+    from transformers import AutoTokenizer, AutoModelForCausalLM, AutoConfig
     from peft import PeftModel
     job=json.loads(Path(job_path).read_text()); p=job['payload']; kind=job['kind']
     device=device_name()
     tokenizer=AutoTokenizer.from_pretrained(p['model'],revision=p['revision'],trust_remote_code=False)
-    model=AutoModelForCausalLM.from_pretrained(p['model'],revision=p['revision'],torch_dtype=torch.float16,attn_implementation='sdpa',trust_remote_code=False,use_safetensors=True).to(device).eval()
+    config=AutoConfig.from_pretrained(p['model'],revision=p['revision'],trust_remote_code=False)
+    model=AutoModelForCausalLM.from_pretrained(p['model'],revision=p['revision'],config=config,torch_dtype=model_dtype(config,device),attn_implementation='sdpa',trust_remote_code=False,use_safetensors=True).to(device).eval()
     adapter=p.get('adapter_path')
     if adapter: model=PeftModel.from_pretrained(model,adapter).eval()
     def generate(text):

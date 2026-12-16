@@ -59,9 +59,9 @@ def encode_examples(tokenizer, rows, system_prompt, max_tokens):
 
 def train(job_path, output_dir):
     import torch
-    from device import device_name, peak_memory
+    from device import device_name, peak_memory, model_dtype
     from peft import LoraConfig, get_peft_model
-    from transformers import AutoModelForCausalLM, AutoTokenizer, set_seed
+    from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, set_seed
 
     job = json.loads(Path(job_path).read_text())
     rows = validate_job(job)
@@ -87,12 +87,14 @@ def train(job_path, output_dir):
         print(json.dumps({'event': 'over_limit', 'examples': exceeded[start:start + 20]}), flush=True)
     if exceeded:
         raise ValueError(f'{len(exceeded)} examples exceed the configured {max_tokens}-token limit; no truncation was performed')
-    model = AutoModelForCausalLM.from_pretrained(model_id, revision=revision, torch_dtype=torch.float16, attn_implementation='sdpa', trust_remote_code=False)
+    config = AutoConfig.from_pretrained(model_id, revision=revision, trust_remote_code=False)
+    model = AutoModelForCausalLM.from_pretrained(model_id, revision=revision, config=config, torch_dtype=model_dtype(config, device), attn_implementation='sdpa', trust_remote_code=False)
     context_limit = getattr(model.config, 'max_position_embeddings', None)
     if isinstance(context_limit, int) and max_tokens > context_limit:
         raise ValueError(f'Sequence limit {max_tokens} exceeds model context {context_limit}')
     model.config.use_cache = False
-    model = get_peft_model(model, LoraConfig(r=rank, lora_alpha=2*rank, lora_dropout=0.05, task_type='CAUSAL_LM'))
+    target_modules = ['q_proj', 'v_proj'] if getattr(config, 'model_type', '') == 'gemma3_text' else None
+    model = get_peft_model(model, LoraConfig(r=rank, lora_alpha=2*rank, lora_dropout=0.05, task_type='CAUSAL_LM', target_modules=target_modules))
     model.gradient_checkpointing_enable()
     model.enable_input_require_grads()
     model.to(device)

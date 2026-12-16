@@ -67,7 +67,7 @@ Replace `VERSION` with a published image tag such as `v1.0`. The worker image ta
 
 ## Current scope
 
-Training uses FP16 supervised LoRA with compatible Transformers causal language models. Model verification checks inference compatibility; it does not guarantee training compatibility or that a model fits in GPU memory. The app tracks one worker and runs one job at a time. QLoRA, multi-GPU training, and exact optimizer-state resume are not implemented.
+Training uses supervised LoRA (FP16, or BF16 for Gemma 3) with compatible Transformers causal language models. Model verification checks inference compatibility; it does not guarantee training compatibility or that a model fits in GPU memory. The app tracks one worker and runs one job at a time. QLoRA, multi-GPU training, and exact optimizer-state resume are not implemented.
 
 Validation loss and exact-match scores are useful signals, but reviewing generated outputs remains important. Keep test examples independent of training and model selection.
 
