@@ -630,6 +630,62 @@ class ProjectAPITest(unittest.TestCase):
             with database(Path(self.tmp.name)/'data.sqlite3') as db:
                 self.assertEqual(db.execute('SELECT count(*) FROM run_cleanup_queue').fetchone()[0],0)
 
+    def test_study_prune_endpoint_keeps_results_and_queues_worker_cleanup(self):
+        from llmtron import optimization
+        with patch.dict(os.environ, {'LLM_TRON_TRAINING_ENABLED':'1','LLM_TRON_WORKER_TOKEN':'worker'}):
+            _,project=self.request('POST','/api/v1/projects',{'name':'Prune adapters','task_type':'text'})
+            pid=project['id']; root=Path(self.tmp.name)
+            with database(root/'data.sqlite3') as db:
+                jobs.install(db); tasks.install(db); optimization.install(db)
+                vid=db.execute("INSERT INTO versions(project_id,name,seed,sha256) VALUES (?,'v','1','hash')",(pid,)).lastrowid
+                db.execute("INSERT INTO version_examples(version_id,example_id,split,snapshot) VALUES (?,1,'valid','{}')",(vid,))
+                source=db.execute("INSERT INTO runs(project_id,version_id,name,base_model,config,status) VALUES (?,?,'source','model',?,'draft')",(pid,vid,json.dumps({'settings_version':2,'model_revision':'a'*40}))).lastrowid
+                sid=optimization.create(db,pid,source,'study',{'trial_limit':3,'space':{'learning_rate':[.00001,.001]}})
+                for number,loss in ((1,.5),(2,.8)):
+                    rid=db.execute("INSERT INTO runs(project_id,version_id,name,base_model,config,status) VALUES (?,?,?,'model','{}','completed')",(pid,vid,f'trial {number}')).lastrowid
+                    db.execute("INSERT INTO optimization_trials(study_id,number,run_id,params) VALUES (?,?,?,'{}')",(sid,number,rid))
+                    aid=db.execute("INSERT INTO job_attempts(run_id,lease_hash,state) VALUES (?,'h','completed')",(rid,)).lastrowid
+                    db.execute("INSERT INTO job_events(attempt_id,kind,message) VALUES (?,'log',?)",(aid,json.dumps({'event':'checkpoint','step':10,'validation_loss':loss})))
+                    for name in ('adapter/adapter_config.json','adapter/adapter_model.safetensors','manifest.json'):
+                        db.execute('INSERT INTO job_artifacts(attempt_id,name,sha256,size) VALUES (?,?,?,1)',(aid,name,'hash'))
+                        file=root/'artifacts'/str(aid)/name;file.parent.mkdir(parents=True,exist_ok=True);file.write_text('x')
+                    if number==2: removed_attempt=aid
+            response=self.request('POST',f'/api/v1/projects/{pid}/optimizations/{sid}/prune-adapters',{})
+            self.assertEqual(response[0],200); self.assertEqual(response[1]['removed_trials'],1)
+            group=self.request('GET',f'/api/v1/projects/{pid}/optimizations/{sid}')[1]
+            self.assertTrue(group['trials'][0]['adapter_available']);self.assertFalse(group['trials'][1]['adapter_available'])
+            self.assertEqual(group['trials'][1]['validation_loss'],.8)
+            heartbeat=self.request('POST','/api/v1/worker/heartbeat',{'name':'worker'},authorization='Bearer worker')[1]
+            self.assertIn(removed_attempt,heartbeat['cleanup_attempts'])
+            self.assertTrue((root/'artifacts'/str(removed_attempt)/'manifest.json').exists())
+            self.assertFalse((root/'artifacts'/str(removed_attempt)/'adapter').exists())
+
+    def test_evaluation_displays_adapter_and_preserves_base_model_identity(self):
+        with patch.dict(os.environ, {'LLM_TRON_TRAINING_ENABLED':'1'}):
+            _,project=self.request('POST','/api/v1/projects',{'name':'Evaluation provenance','task_type':'text'})
+            pid=project['id']; base=f'/api/v1/projects/{pid}/tasks'
+            with database(Path(self.tmp.name)/'data.sqlite3') as db:
+                jobs.install(db); tasks.install(db)
+                vid=db.execute("INSERT INTO versions(project_id,name,seed,sha256) VALUES (?,'v','1','hash')",(pid,)).lastrowid
+                rid=db.execute("INSERT INTO runs(project_id,version_id,name,base_model,config,status) VALUES (?,?,'Great adapter','example/model','{}','completed')",(pid,vid)).lastrowid
+                aid=db.execute("INSERT INTO job_attempts(run_id,lease_hash,state) VALUES (?,'h','completed')",(rid,)).lastrowid
+                for name in ('adapter/adapter_config.json','adapter/adapter_model.safetensors'):
+                    db.execute('INSERT INTO job_artifacts(attempt_id,name,sha256,size) VALUES (?,?,?,1)',(aid,name,'hash'))
+                adapted=db.execute("INSERT INTO worker_tasks(project_id,kind,payload,state,result) VALUES (?,'evaluation',?,'completed','{}')",(pid,json.dumps({'model':'example/model','adapter_attempt_id':aid}))).lastrowid
+                plain=db.execute("INSERT INTO worker_tasks(project_id,kind,payload,state,result) VALUES (?,'evaluation',?,'completed','{}')",(pid,json.dumps({'model':'example/model'}))).lastrowid
+            listed={x['id']:x for x in self.request('GET',base)[1]['tasks']}
+            self.assertEqual(listed[adapted]['adapter_name'],'Great adapter')
+            self.assertEqual(listed[adapted]['adapter_run_id'],rid)
+            self.assertTrue(listed[adapted]['adapter_available'])
+            self.assertNotIn('payload',listed[adapted])
+            self.assertIsNone(listed[plain]['adapter_attempt_id'])
+            detail=self.request('GET',f'{base}/{adapted}')[1]
+            self.assertEqual(detail['adapter_name'],'Great adapter')
+            with database(Path(self.tmp.name)/'data.sqlite3') as db:
+                db.execute("DELETE FROM job_artifacts WHERE attempt_id=? AND name='adapter/adapter_model.safetensors'",(aid,))
+            self.assertEqual(self.request('POST',f'{base}/{adapted}/rerun',{})[0],400)
+            self.assertFalse(self.request('GET',f'{base}/{adapted}')[1]['adapter_available'])
+
     def test_worker_heartbeat_requires_token_and_reports_status(self):
         with patch.dict(os.environ, {'LLM_TRON_WORKER_TOKEN': 'secret'}):
             path = '/api/v1/worker/heartbeat'

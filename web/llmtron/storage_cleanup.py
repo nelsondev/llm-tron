@@ -1,5 +1,6 @@
 """Durable cleanup for explicitly deleted training runs."""
 import json
+import re
 import shutil
 from pathlib import Path
 
@@ -11,6 +12,7 @@ def install(db):
         attempt_id INTEGER PRIMARY KEY, web_done INTEGER NOT NULL DEFAULT 0,
         worker_done INTEGER NOT NULL DEFAULT 0)''')
     db.execute('CREATE TABLE IF NOT EXISTS task_cleanup_queue (task_id INTEGER PRIMARY KEY)')
+    db.execute('''CREATE TABLE IF NOT EXISTS adapter_cleanup_queue (attempt_id INTEGER PRIMARY KEY, web_done INTEGER NOT NULL DEFAULT 0, worker_done INTEGER NOT NULL DEFAULT 0)''')
 
 
 def remove_runs(db, run_ids):
@@ -73,6 +75,21 @@ def clean_web(db, data_dir):
             continue
         db.execute('UPDATE run_cleanup_queue SET web_done=1 WHERE attempt_id=?',(row['attempt_id'],))
     db.execute('DELETE FROM run_cleanup_queue WHERE web_done=1 AND worker_done=1')
+    for row in db.execute('SELECT attempt_id FROM adapter_cleanup_queue WHERE web_done=0 ORDER BY attempt_id LIMIT 50').fetchall():
+        target=root / str(row['attempt_id'])
+        try:
+            if target.is_symlink():
+                continue  # Never follow or alter an unexpected artifact root.
+            if target.exists():
+                for folder in target.iterdir():
+                    if folder.name == 'adapter' or re.fullmatch(r'checkpoint-[0-9]+',folder.name):
+                        if folder.is_symlink(): folder.unlink()
+                        elif folder.is_dir(): shutil.rmtree(folder)
+        except OSError:
+            continue
+        db.execute('UPDATE adapter_cleanup_queue SET web_done=1 WHERE attempt_id=?',(row['attempt_id'],))
+    db.execute('DELETE FROM adapter_cleanup_queue WHERE web_done=1 AND worker_done=1')
+
 
 
 def compact_old_steps(db):

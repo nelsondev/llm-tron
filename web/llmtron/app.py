@@ -46,6 +46,27 @@ def example_metrics(db, project_id, include_ids=False):
     return metrics, duplicates
 
 
+def task_with_adapter(db, row, *, include_payload=False):
+    """Expose provenance without returning full task inputs in list responses."""
+    value=dict(row)
+    try: payload=json.loads(value.get('payload') or '{}')
+    except (TypeError, ValueError): payload={}
+    if not isinstance(payload,dict): payload={}
+    attempt=payload.get('adapter_attempt_id')
+    value['model']=payload.get('model')
+    value['adapter_attempt_id']=attempt if type(attempt) is int else None
+    value['adapter_name']=payload.get('adapter_name'); value['adapter_run_id']=payload.get('adapter_run_id')
+    value['adapter_available']=None
+    if value['adapter_attempt_id'] is not None:
+        run=db.execute("""SELECT r.id,r.name,
+            (SELECT COUNT(*) FROM job_artifacts f WHERE f.attempt_id=a.id AND f.name IN ('adapter/adapter_config.json','adapter/adapter_model.safetensors')) AS files
+            FROM job_attempts a JOIN runs r ON r.id=a.run_id WHERE a.id=?""",(attempt,)).fetchone()
+        if run: value['adapter_name']=run['name']; value['adapter_run_id']=run['id']
+        value['adapter_available']=bool(run and run['files']==2)
+    if not include_payload: value.pop('payload',None)
+    return value
+
+
 def handler_for(db_path):
     class Handler(BaseHTTPRequestHandler):
         def send_json(self, status, value):
@@ -221,6 +242,12 @@ def handler_for(db_path):
                         if original['kind'] != 'evaluation' or original['state'] not in ('completed','failed','interrupted','cancelled'):
                             raise ValueError('Only finished evaluations can be run again')
                         self.read_json()
+                        db.commit(); db.execute('BEGIN IMMEDIATE')
+                        original=db.execute("SELECT * FROM worker_tasks WHERE id=? AND project_id=? AND deleted_at IS NULL",(tid,pid)).fetchone()
+                        if not original: raise LookupError('Evaluation not found')
+                        old_payload=json.loads(original['payload']); adapter_id=old_payload.get('adapter_attempt_id')
+                        if adapter_id and not all(db.execute('SELECT 1 FROM job_artifacts WHERE attempt_id=? AND name=?',(adapter_id,'adapter/'+filename)).fetchone() for filename in ('adapter_config.json','adapter_model.safetensors')):
+                            raise ValueError('This adapter was removed; choose another adapter for a new evaluation')
                         cur=db.execute("INSERT INTO worker_tasks(id,project_id,kind,payload) VALUES (?,?,'evaluation',?)",(tasks.next_task_id(db),pid,original['payload']))
                         db.commit(); return self.send_json(201,{'id':cur.lastrowid,'state':'queued'})
                     if tid and (method=='DELETE' or (method=='POST' and cancel)):
@@ -241,9 +268,11 @@ def handler_for(db_path):
                         if tid:
                             row=db.execute('SELECT * FROM worker_tasks WHERE id=? AND project_id=? AND deleted_at IS NULL',(tid,pid)).fetchone()
                             if not row: raise LookupError('Task not found')
-                            return self.send_json(200,dict(row))
-                        return self.send_json(200,{'tasks':[dict(r) for r in db.execute('SELECT id,kind,state,error,progress,created_at,updated_at FROM worker_tasks WHERE project_id=? AND deleted_at IS NULL ORDER BY id DESC LIMIT 100',(pid,))]})
-                    data=self.read_json(); kind=data.get('kind'); model_id=data.get('model_id'); run_id=data.get('run_id')
+                            return self.send_json(200,task_with_adapter(db,row,include_payload=True))
+                        rows=db.execute('SELECT id,kind,state,error,progress,payload,created_at,updated_at FROM worker_tasks WHERE project_id=? AND deleted_at IS NULL ORDER BY id DESC LIMIT 100',(pid,)).fetchall()
+                        return self.send_json(200,{'tasks':[task_with_adapter(db,r) for r in rows]})
+                    data=self.read_json(); db.commit(); db.execute('BEGIN IMMEDIATE')
+                    kind=data.get('kind'); model_id=data.get('model_id'); run_id=data.get('run_id')
                     if kind not in ('playground','evaluation'): raise ValueError('Invalid task type')
                     model=db.execute("SELECT * FROM model_catalog WHERE id=? AND status='verified' AND deleted_at IS NULL",(model_id,)).fetchone()
                     if not model: raise ValueError('Choose a verified model')
@@ -275,6 +304,7 @@ def handler_for(db_path):
                             if not artifact or not target.is_file() or hashlib.sha256(target.read_bytes()).hexdigest()!=artifact['sha256']:
                                 raise ValueError('A complete integrity-checked adapter is required')
                         payload['adapter_attempt_id']=attempt['id']
+                        payload['adapter_run_id']=run['id']; payload['adapter_name']=run['name']
                     if kind=='playground':
                         text=data.get('input')
                         if not isinstance(text,str) or not 1<=len(text.strip())<=50000: raise ValueError('Enter input text')
@@ -411,7 +441,7 @@ def handler_for(db_path):
                     self.end_headers()
                     self.wfile.write(content)
                     return
-                match_study = re.fullmatch(r'/api/v1/projects/(\d+)/optimizations(?:/(\d+)(?:/(start|cancel))?)?', path)
+                match_study = re.fullmatch(r'/api/v1/projects/(\d+)/optimizations(?:/(\d+)(?:/(start|cancel|prune-adapters))?)?', path)
                 if match_study:
                     pid, sid, action = match_study.groups()
                     require_project(db, pid); optimization.install(db)
@@ -424,6 +454,10 @@ def handler_for(db_path):
                         self.read_json()
                         if not training_enabled: return self.send_json(503, {'error': 'Training is disabled'})
                         db.commit(); db.execute('BEGIN IMMEDIATE')
+                        if action == 'prune-adapters':
+                            result=optimization.prune_adapters(db,pid,sid); db.commit()
+                            storage_cleanup.clean_web(db,Path(db_path).parent); db.commit()
+                            return self.send_json(200,result)
                         (optimization.start if action == 'start' else optimization.cancel)(db, pid, sid)
                         db.commit(); return self.send_json(200, optimization.details(db, pid, sid))
                     if method == 'DELETE' and sid and not action:
@@ -479,6 +513,7 @@ def handler_for(db_path):
                         raise ValueError('Invalid cleanup acknowledgement')
                     jobs.install(db)
                     db.executemany('UPDATE run_cleanup_queue SET worker_done=1 WHERE attempt_id=?',[(x,) for x in ids])
+                    db.executemany('UPDATE adapter_cleanup_queue SET worker_done=1 WHERE attempt_id=?',[(x,) for x in ids])
                     db.executemany('DELETE FROM task_cleanup_queue WHERE task_id=?',[(x,) for x in task_ids])
                     storage_cleanup.clean_web(db,Path(db_path).parent); db.commit()
                     return self.send_json(200,{'ok':True})
@@ -494,7 +529,7 @@ def handler_for(db_path):
                         raise ValueError('Invalid worker details')
                     db.execute('INSERT INTO worker_status (id,name,details,last_seen) VALUES (1,?,?,CURRENT_TIMESTAMP) ON CONFLICT(id) DO UPDATE SET name=excluded.name, details=excluded.details, last_seen=CURRENT_TIMESTAMP', (name, canonical(details)))
                     jobs.install(db); tasks.install(db); storage_cleanup.clean_web(db,Path(db_path).parent); storage_cleanup.compact_old_steps(db)
-                    pending=[r['attempt_id'] for r in db.execute('SELECT attempt_id FROM run_cleanup_queue WHERE worker_done=0 ORDER BY attempt_id LIMIT 50')]
+                    pending=[r['attempt_id'] for r in db.execute('SELECT attempt_id FROM run_cleanup_queue WHERE worker_done=0 UNION SELECT attempt_id FROM adapter_cleanup_queue WHERE worker_done=0 ORDER BY attempt_id LIMIT 50')]
                     db.commit()
                     pending_tasks=[r['task_id'] for r in db.execute('SELECT task_id FROM task_cleanup_queue ORDER BY task_id LIMIT 50')]
                     return self.send_json(200, {'ok': True, 'cleanup_attempts':pending, 'cleanup_tasks':pending_tasks})
@@ -792,8 +827,12 @@ def handler_for(db_path):
                     return self.send_json(200,{'ok':True})
                 if resource == 'runs' and not item_id:
                     if method == 'GET':
-                        optimization.install(db)
-                        rows = db.execute('SELECT r.*, (SELECT ot.study_id FROM optimization_trials ot JOIN optimization_studies os ON os.id=ot.study_id WHERE ot.run_id=r.id AND os.deleted_at IS NULL LIMIT 1) AS optimization_id FROM runs r WHERE r.project_id=? AND r.deleted_at IS NULL ORDER BY r.id DESC', (pid,))
+                        optimization.install(db); jobs.install(db)
+                        rows = db.execute("""SELECT r.*, (SELECT ot.study_id FROM optimization_trials ot JOIN optimization_studies os ON os.id=ot.study_id WHERE ot.run_id=r.id AND os.deleted_at IS NULL LIMIT 1) AS optimization_id,
+                            EXISTS(SELECT 1 FROM job_attempts a WHERE a.id=(SELECT MAX(a2.id) FROM job_attempts a2 WHERE a2.run_id=r.id AND a2.state='completed') AND
+                                EXISTS(SELECT 1 FROM job_artifacts f WHERE f.attempt_id=a.id AND f.name='adapter/adapter_config.json') AND
+                                EXISTS(SELECT 1 FROM job_artifacts f WHERE f.attempt_id=a.id AND f.name='adapter/adapter_model.safetensors')) AS adapter_available
+                            FROM runs r WHERE r.project_id=? AND r.deleted_at IS NULL ORDER BY r.id DESC""", (pid,))
                         return self.send_json(200, {'runs': [dict(r) for r in rows]})
                     if method == 'POST':
                         data = self.read_json()

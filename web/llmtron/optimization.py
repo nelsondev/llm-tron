@@ -91,8 +91,40 @@ def details(db, project_id, study_id):
         trial['validation_loss'] = result['loss'] if result else None
         trial['validation_event_id'] = result['event_id'] if result else None
         trial['validation_recorded_at'] = result['recorded_at'] if result else None
+        attempt=db.execute('SELECT id FROM job_attempts WHERE run_id=? ORDER BY id DESC LIMIT 1',(trial['id'],)).fetchone()
+        trial['adapter_available']=bool(attempt and all(db.execute('SELECT 1 FROM job_artifacts WHERE attempt_id=? AND name=?',(attempt['id'],'adapter/'+name)).fetchone() for name in ('adapter_config.json','adapter_model.safetensors')))
+        trial['has_weights']=bool(attempt and db.execute("SELECT 1 FROM job_artifacts WHERE attempt_id=? AND (name LIKE 'adapter/%' OR name LIKE 'checkpoint-%/%') LIMIT 1",(attempt['id'],)).fetchone())
         trials.append(trial)
     return {'study': value, 'trials': trials}
+
+
+def prune_adapters(db, project_id, study_id):
+    """Remove lesser trial weights while retaining metrics, logs and evaluations."""
+    from . import storage_cleanup
+    storage_cleanup.install(db)
+    group=details(db,project_id,study_id)
+    ranked=[t for t in group['trials'] if t['status']=='completed' and t['adapter_available'] and t['validation_loss'] is not None]
+    if not ranked: raise ValueError('No completed adapter with a validation score is available to keep')
+    best=min(ranked,key=lambda t:t['validation_loss'])
+    candidates=[t for t in group['trials'] if t['id']!=best['id'] and t['has_weights'] and t['status'] not in ('queued','preparing','running','cancelling') and t['validation_loss'] is not None]
+    attempts=[]
+    for trial in candidates:
+        rows=db.execute('SELECT id FROM job_attempts WHERE run_id=?',(trial['id'],)).fetchall()
+        attempts.extend(row['id'] for row in rows)
+    if attempts:
+        for attempt in attempts:
+            if db.execute("SELECT 1 FROM job_attempts WHERE id=? AND state IN ('preparing','running','cancelling')",(attempt,)).fetchone():
+                raise ValueError('Wait for active training attempts to finish')
+        for task in db.execute("SELECT state,payload FROM worker_tasks WHERE state IN ('queued','running','cancelling')"):
+            try: ref=json.loads(task['payload']).get('adapter_attempt_id')
+            except (ValueError,AttributeError): ref=None
+            if ref in attempts: raise ValueError('Wait for evaluations using these adapters to finish')
+        for attempt in attempts:
+            db.execute('INSERT OR IGNORE INTO adapter_cleanup_queue(attempt_id) VALUES (?)',(attempt,))
+            rows=db.execute('SELECT name FROM job_artifacts WHERE attempt_id=?',(attempt,)).fetchall()
+            names=[row['name'] for row in rows if row['name'].startswith('adapter/') or row['name'].startswith('checkpoint-')]
+            db.executemany('DELETE FROM job_artifacts WHERE attempt_id=? AND name=?',[(attempt,name) for name in names])
+    return {'kept_run_id':best['id'],'removed_trials':len(candidates)}
 
 
 def score_info(db, run_id, config):
