@@ -486,11 +486,12 @@ input[type=checkbox], input[type=radio], input[type=range] { accent-color:var(--
 .training-advanced__section p.training-advanced__hint { margin-top:0; }
 @media (max-width:540px) { .training-advanced__grid { grid-template-columns:1fr; } }
 
-.worker-console__meters { display: grid; gap: 9px; margin-bottom: 12px; }
+.worker-console__meters { display: grid; gap: 9px; }
+.worker-progress__status { overflow: hidden; margin: 0 0 10px; color: #a99db3; font-size: 10px; text-overflow: ellipsis; white-space: nowrap; }
 .worker-meter__heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 5px; color: #9c93a6; font-size: 10px; line-height: 1.2; }
 .worker-meter__heading span:last-child { color: #d6cddd; font-variant-numeric: tabular-nums; }
 .worker-meter__track { height: 4px; overflow: hidden; border-radius: 999px; background: #38333e; }
 .worker-meter__fill { height: 100%; border-radius: inherit; transition: width .3s ease; }
+.worker-meter__fill--group { background: #c3a1e4; }
 .worker-meter__fill--steps { background: #79bceb; }
 .worker-meter__fill--memory { background: #88cda7; }
-.worker-console__screen--compact { height: 4.65em; }

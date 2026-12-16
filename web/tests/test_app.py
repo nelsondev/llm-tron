@@ -168,6 +168,21 @@ class ProjectAPITest(unittest.TestCase):
         self.assertEqual(len(visible),4)
         self.assertTrue(all(r['sweep_id']==group['sweep']['id'] for r in visible))
 
+    def test_capabilities_include_sweep_completion_progress(self):
+        _,project=self.request('POST','/api/v1/projects',{'name':'Sweep status','task_type':'text'})
+        base=f"/api/v1/projects/{project['id']}"
+        for n in range(4): self.request('POST',base+'/examples',{'input':str(n),'output':'answer'})
+        _,version=self.request('POST',base+'/versions',{'name':'snapshot'})
+        status,group=self.request('POST',base+'/runs',{'name':'grid','base_model':'HuggingFaceTB/SmolLM2-135M-Instruct',
+            'version_id':version['id'],'config':{'steps':10},'sweep_grid':{'seed':[42,123]}})
+        self.assertEqual(status,201);first,second=group['runs']
+        with database(Path(self.tmp.name)/'data.sqlite3') as db:
+            db.execute("UPDATE runs SET status='completed' WHERE id=?",(first['id'],))
+            db.execute("UPDATE runs SET status='running' WHERE id=?",(second['id'],))
+        activity=self.request('GET','/api/v1/capabilities')[1]['worker']['activity']
+        self.assertEqual(activity['group']['kind'],'sweep');self.assertEqual(activity['group']['total'],2)
+        self.assertEqual(activity['group']['completed'],1);self.assertEqual(activity['current_step'],0)
+
     def test_sweep_validation_records_follow_event_order(self):
         _,project=self.request('POST','/api/v1/projects',{'name':'Loss history','task_type':'text'})
         base=f"/api/v1/projects/{project['id']}"
@@ -208,6 +223,12 @@ class ProjectAPITest(unittest.TestCase):
             auth='Bearer worker'; claim='/api/v1/worker/jobs/claim'
             job=self.request('POST',claim,{'capabilities':['advanced_training_v1']},authorization=auth)[1]['job']
             self.assertIsNotNone(job);self.assertEqual(job['run']['name'],'study · trial 1')
+            with database(Path(self.tmp.name)/'data.sqlite3') as db:
+                db.execute("INSERT INTO job_events(attempt_id,kind,message) VALUES (?,'log',?)",(job['attempt_id'],json.dumps({'step':9,'loss':1.0})))
+                db.executemany("INSERT INTO job_events(attempt_id,kind,message) VALUES (?,'log',?)",[(job['attempt_id'],json.dumps({'event':'validation_progress','completed':i,'total':110})) for i in range(105)])
+            activity=self.request('GET','/api/v1/capabilities')[1]['worker']['activity']
+            self.assertEqual(activity['group']['kind'],'optuna');self.assertEqual(activity['group']['total'],3)
+            self.assertEqual(activity['group']['completed'],0);self.assertEqual(activity['current_step'],9)
             listed=self.request('GET',base+'/runs')[1]['runs'];self.assertEqual(listed[0]['optimization_id'],sid)
             self.assertEqual(self.request('POST',base+f'/optimizations/{sid}/cancel',{})[0],200)
             self.assertEqual(self.request('POST',f"/api/v1/worker/jobs/{job['attempt_id']}/status",{'lease':job['lease']},authorization=auth)[1]['state'],'cancelling')

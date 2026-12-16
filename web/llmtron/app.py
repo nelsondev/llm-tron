@@ -13,7 +13,7 @@ from urllib.error import URLError
 
 from .training_options import advanced_options
 from .store import database, require_project, project_data, example_data, import_examples, create_version, canonical
-from . import jobs, tasks, sweeps, optimization, worker_auth
+from . import jobs, tasks, sweeps, optimization, worker_auth, activity_progress
 from .model_search import search_models
 from .export_dataset import export_version
 from .validation import validate_label
@@ -518,7 +518,11 @@ def handler_for(db_path):
                     if active_run:
                         events = db.execute('SELECT e.message FROM job_events e JOIN job_attempts a ON a.id=e.attempt_id WHERE a.run_id=? ORDER BY e.id DESC LIMIT 100',(active_run['id'],)).fetchall()
                         run_info = dict(active_run); config = json.loads(run_info.pop('config')); run_info['steps'] = config.get('steps', 10)
-                        info['activity'] = {'type':'training', **run_info, 'events':[e['message'] for e in reversed(events)]}
+                        messages = [e['message'] for e in reversed(events)]
+                        sweeps.install(db); optimization.install(db)
+                        run_info['group'] = activity_progress.group_progress(db, active_run['id'])
+                        run_info['current_step'] = activity_progress.latest_step(db, active_run['id'], messages)
+                        info['activity'] = {'type':'training', **run_info, 'events':messages}
                     elif active_task:
                         info['activity'] = {'type':'task', **dict(active_task)}
                     return self.send_json(200, {'worker': info, 'training': training_enabled, 'evaluation': bool(training_enabled and info['state'] == 'online' and 'inference_tasks_v1' in info['details'].get('capabilities', [])), 'export': False, 'dataset_export': True, 'vision_training': False})

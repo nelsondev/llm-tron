@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { formatWorkerEvent, workerOutput, compactWorkerEvent, compactWorkerOutput, workerTerminalStats } from '../src/worker-output.js'
+import { formatWorkerEvent, workerOutput, workerTerminalStats } from '../src/worker-output.js'
 assert.equal(formatWorkerEvent('{"step":2,"loss":0.5}'),'step 2 · loss 0.5')
 assert.equal(formatWorkerEvent('worker output'),'worker output')
 assert.equal(formatWorkerEvent('{"step":1,"loss":0.5,"gpu_peak_bytes":1048576,"gpu_reserved_peak_bytes":2097152,"gpu_device_used_bytes":3145728}'),'step 1 · loss 0.5 · peak tensors 1 MiB · peak reserved 2 MiB · runtime used 3 MiB')
@@ -11,15 +11,14 @@ assert.deepEqual(workerOutput({state:'online',activity:{type:'task',progress:'{"
 assert.equal(workerOutput({state:'online',activity:{type:'training',events:Array.from({length:120},(_,i)=>String(i))}}).length,100)
 console.log('Worker output uses reported events and ignores stale offline activity')
 
-assert.equal(compactWorkerEvent('{"step":23,"loss":0.54321,"gpu_peak_bytes":1048576}'),'step 23 · loss 0.5432')
-assert.equal(compactWorkerEvent('{"event":"checkpoint","step":60,"validation_loss":0.5,"best_step":60}'),'step 60 · val 0.5000')
-assert.equal(compactWorkerEvent('{"event":"validation_progress","completed":2,"total":4}'),'validating · 2/4')
-assert.equal(compactWorkerEvent('unimportant diagnostic'),null)
-assert.equal(compactWorkerEvent('RuntimeError: out of memory'),'RuntimeError: out of memory')
-assert.deepEqual(compactWorkerOutput({state:'online',activity:{type:'training',events:['noise','{"step":1,"loss":0.5}']}},),[])
-assert.deepEqual(compactWorkerOutput({state:'offline',activity:{type:'training',events:['{"step":1,"loss":0.5}']}}),[])
 
 const stats=workerTerminalStats({state:'online',details:{gpus:[{memory_used_mib:2048,memory_total_mib:8192}]},activity:{type:'training',steps:100,events:['not json','{"step":50,"loss":0.5}']}})
 assert.equal(stats.steps.percent,50)
 assert.equal(stats.vmem.percent,25)
 assert.equal(workerTerminalStats({state:'online',details:{gpus:[{memory_estimate:true,memory_total_mib:8192,memory_used_mib:0}]}}).vmem,null)
+
+const groupStats=workerTerminalStats({state:'online',activity:{type:'training',steps:100,current_step:45,events:[],group:{kind:'optuna',completed:3,total:20}}})
+assert.equal(groupStats.group.percent,15)
+assert.equal(groupStats.steps.percent,45)
+assert.equal(workerTerminalStats({state:'online',activity:{group:{kind:'sweep',completed:5,total:10}}}).group.percent,50)
+assert.equal(workerTerminalStats({state:'offline',activity:{group:{kind:'sweep',completed:5,total:10}}}).group,null)
