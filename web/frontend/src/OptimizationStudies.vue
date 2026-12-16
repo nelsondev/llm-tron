@@ -1,5 +1,5 @@
 <script setup>
-import { computed, ref, watch, onMounted, onBeforeUnmount } from 'vue'
+import { computed, ref, watch, onMounted, onBeforeUnmount, defineAsyncComponent } from 'vue'
 import StandardDialog from './StandardDialog.vue'
 import WorkspaceCard from './ui/WorkspaceCard.vue'
 import UiBadge from './ui/UiBadge.vue'
@@ -8,6 +8,7 @@ import CardHeading from './ui/CardHeading.vue'
 import PopoverMenu from './PopoverMenu.vue'
 import MenuItem from './ui/MenuItem.vue'
 import { EyeIcon, TrashIcon } from '@heroicons/vue/24/outline'
+const SweepLossChart=defineAsyncComponent(()=>import('./SweepLossChart.vue'))
 const props=defineProps({projectId:[String,Number], api:Function, refreshKey:Number, canTrain:Boolean, confirmRemoval:Function, view:{type:String,default:'grid'}})
 const emit=defineEmits(['view-run','error','count','changed'])
 const studies=ref([]), busy=ref(null), selectedId=ref(null)
@@ -39,6 +40,7 @@ onBeforeUnmount(()=>{generation++;clearInterval(timer)})
   <StandardDialog v-if="selected" :title="selected.study.name" eyebrow="OPTUNA STUDY" wide @close="selectedId=null">
     <div class="space-y-5"><div class="flex flex-wrap items-center justify-between gap-3"><div><p class="text-sm font-semibold">Automatic hyperparameter search</p><p class="mt-1 text-xs leading-relaxed text-[#aaa3b3]">Trials run sequentially. Optuna uses validation loss to choose later settings.</p></div><UiBadge>{{ selected.study.state }}</UiBadge></div>
       <div class="grid grid-cols-2 gap-3 sm:grid-cols-4"><div class="rounded-xl border border-line bg-[#1d1a24] p-3"><p class="text-xs text-[#aaa3b3]">Trials</p><p class="mt-1 text-lg font-bold">{{ selected.trials.length }} / {{ selected.study.trial_limit }}</p></div><div class="rounded-xl border border-line bg-[#1d1a24] p-3"><p class="text-xs text-[#aaa3b3]">Best loss</p><p class="mt-1 text-lg font-bold text-[#8fd9b2]">{{ ranked[0]?.validation_loss?.toFixed(4) ?? '—' }}</p></div><div class="rounded-xl border border-line bg-[#1d1a24] p-3"><p class="text-xs text-[#aaa3b3]">Completed</p><p class="mt-1 text-lg font-bold">{{ ranked.length }}</p></div><div class="rounded-xl border border-line bg-[#1d1a24] p-3"><p class="text-xs text-[#aaa3b3]">Pruned</p><p class="mt-1 text-lg font-bold">{{ selected.trials.filter(t=>t.display_status==='pruned').length }}</p></div></div>
+      <SweepLossChart :runs="selected.trials" kind="study"/>
       <section><h3 class="text-sm font-semibold">Search ranges</h3><div class="mt-2 flex flex-wrap gap-2"><span v-for="(range,key) in selected.study.search_space" :key="key" class="rounded-lg border border-line bg-[#1d1a24] px-3 py-2 text-xs"><span class="text-[#aaa3b3]">{{ label(key) }}</span> <strong class="ml-1">{{ number(range[0]) }} – {{ number(range[1]) }}</strong></span></div><p class="mt-3 text-xs leading-relaxed text-[#aaa3b3]">After three completed trials, Optuna may stop a trial at a validation checkpoint at or after step 60 if its best result is worse than the median at the same step. Pruned and failed trials count toward the limit.</p></section>
       <section><div class="flex items-center justify-between gap-3"><h3 class="text-sm font-semibold">Trials</h3><span class="text-xs text-[#aaa3b3]">Newest first</span></div><div v-if="selected.trials.length" class="mt-2 overflow-hidden rounded-xl border border-line"><button v-for="t in [...selected.trials].reverse()" :key="t.id" type="button" class="block w-full border-b border-line p-3 text-left transition hover:bg-[#282530] focus-visible:relative focus-visible:outline focus-visible:outline-2 focus-visible:outline-violet-400 last:border-0" :aria-label="`View trial ${t.number}`" @click="openRun(t.id)"><div class="flex flex-wrap items-center justify-between gap-2"><span class="text-sm font-semibold text-violet-200">Trial {{ t.number }} <span v-if="ranked[0]?.id===t.id" class="ml-1 text-xs text-[#8fd9b2]">Best</span></span><div class="flex items-center gap-3"><span v-if="t.validation_loss != null" class="text-sm font-semibold">{{ t.validation_loss.toFixed(4) }}</span><UiBadge>{{ t.display_status || t.status }}</UiBadge></div></div><p class="mt-2 break-words text-xs leading-relaxed text-[#aaa3b3]">{{ Object.entries(t.params).map(([k,v])=>`${label(k)}: ${number(v)}`).join(' · ') }}<span v-if="t.pruned_at_step"> · stopped at step {{ t.pruned_at_step }}</span></p></button></div><p v-else class="mt-2 rounded-xl border border-dashed border-line p-5 text-center text-xs text-[#aaa3b3]">No trials yet. Start the study when you’re ready.</p></section>
     </div>

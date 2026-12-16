@@ -64,21 +64,26 @@ def details(db, project_id, study_id):
             trial['display_status'] = 'pruned' if trial['status'] == 'cancelled' else 'pruning'
         else:
             trial['display_status'] = trial['status']
-        trial['validation_loss'] = score(db, trial['id'], trial['config']) if trial['status'] == 'completed' else None
+        result = score_info(db, trial['id'], trial['config']) if trial['status'] == 'completed' else None
+        trial['validation_loss'] = result['loss'] if result else None
+        trial['validation_event_id'] = result['event_id'] if result else None
+        trial['validation_recorded_at'] = result['recorded_at'] if result else None
         trials.append(trial)
     return {'study': value, 'trials': trials}
 
 
-def score(db, run_id, config):
+def score_info(db, run_id, config):
     attempt = db.execute('SELECT id FROM job_attempts WHERE run_id=? ORDER BY id DESC LIMIT 1', (run_id,)).fetchone()
     if not attempt: return None
     losses = []
-    for row in db.execute("SELECT message FROM job_events WHERE attempt_id=? AND kind='log' AND instr(message, '\"validation_loss\"') > 0 ORDER BY id", (attempt['id'],)):
+    for row in db.execute("SELECT id,created_at,message FROM job_events WHERE attempt_id=? AND kind='log' AND instr(message, '\"validation_loss\"') > 0 ORDER BY id", (attempt['id'],)):
         try:
             value = json.loads(row['message']).get('validation_loss')
-            if type(value) in (int, float) and math.isfinite(value): losses.append(value)
+            if type(value) in (int, float) and math.isfinite(value): losses.append((value,row['id'],row['created_at']))
         except (ValueError, TypeError, AttributeError): pass
-    return (min(losses) if config.get('checkpoint_policy') == 'best_latest' else losses[-1]) if losses else None
+    if not losses: return None
+    loss=min(item[0] for item in losses) if config.get('checkpoint_policy') == 'best_latest' else losses[-1][0]
+    return {'loss':loss, 'event_id':losses[-1][1], 'recorded_at':losses[-1][2]}
 
 
 def start(db, project_id, study_id):
