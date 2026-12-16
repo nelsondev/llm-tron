@@ -10,13 +10,6 @@ def group_progress(db, run_id):
         finished = db.execute('''SELECT COUNT(*) FROM optimization_trials t JOIN runs r ON r.id=t.run_id
             WHERE t.study_id=? AND r.status IN ('completed','failed','cancelled','interrupted')''', (study['id'],)).fetchone()[0]
         return {'kind':'optuna','name':study['name'],'completed':finished,'total':study['trial_limit']}
-    sweep = db.execute('''SELECT s.id,s.name FROM sweep_runs sr JOIN sweeps s ON s.id=sr.sweep_id
-        WHERE sr.run_id=? AND s.deleted_at IS NULL LIMIT 1''', (run_id,)).fetchone()
-    if sweep:
-        total, finished = db.execute('''SELECT COUNT(*),COALESCE(SUM(CASE WHEN r.status IN
-            ('completed','failed','cancelled','interrupted') THEN 1 ELSE 0 END),0)
-            FROM sweep_runs sr JOIN runs r ON r.id=sr.run_id WHERE sr.sweep_id=? AND r.deleted_at IS NULL''', (sweep['id'],)).fetchone()
-        return {'kind':'sweep','name':sweep['name'],'completed':finished,'total':total}
     return None
 
 

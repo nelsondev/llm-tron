@@ -9,6 +9,7 @@ import os
 import random
 import shutil
 import re
+import gc
 import sys
 from pathlib import Path
 
@@ -178,55 +179,92 @@ def train_advanced(torch, model, tokenizer, encoded, settings, device, output, j
     if pad_id is None:
         raise ValueError('The tokenizer needs a pad or EOS token for batching')
     best_loss = float('inf'); best_step = None; latest_loss = None; latest_step = None
+    patience_best = float('inf'); stale_validations = 0; stopped_early = False
+    patience = settings.get('early_stopping_patience', 0)
+    min_delta = settings.get('early_stopping_min_delta', 0.0)
+    auto_batch = settings.get('auto_batch_size', False)
+    microbatch_size = settings['batch_size']
     model.train()
     for step, microbatches in enumerate(batches(encoded['train'], settings, settings['seed']), 1):
-        optimizer.zero_grad(set_to_none=True)
-        total_targets = sum(sum(token != -100 for token in labels) for batch in microbatches for _,labels in batch)
+        group = [example for batch in microbatches for example in batch]
+        total_targets = sum(sum(token != -100 for token in labels) for _,labels in group)
         if not total_targets:
             raise ValueError('Training batch has no assistant target tokens')
-        step_loss = 0.0
-        for batch in microbatches:
-            # Reuse a small set of padded shapes to reduce allocator fragmentation.
-            width=min(job.get('max_seq_length', MAX_TOKENS), ((max(len(tokens) for tokens,_ in batch)+63)//64)*64)
-            ids=torch.full((len(batch),width),pad_id,dtype=torch.long,device=device)
-            targets=torch.full((len(batch),width),-100,dtype=torch.long,device=device)
-            mask=torch.zeros((len(batch),width),dtype=torch.long,device=device)
-            count=0
-            for index,(tokens,labels) in enumerate(batch):
-                ids[index,:len(tokens)]=torch.tensor(tokens,device=device)
-                targets[index,:len(labels)]=torch.tensor(labels,device=device)
-                mask[index,:len(tokens)]=1
-                count+=sum(token != -100 for token in labels)
-            loss=model(input_ids=ids,attention_mask=mask,labels=targets).loss
-            if not torch.isfinite(loss): raise RuntimeError('Training loss is non-finite')
-            weight=count/total_targets
-            (loss*weight).backward()
-            step_loss+=loss.item()*weight
+        cpu_rng = torch.get_rng_state() if auto_batch else None
+        api = torch.cuda if device == 'cuda' else getattr(torch,'xpu',None) if device == 'xpu' else None
+        gpu_rng = api.get_rng_state() if auto_batch and api is not None else None
+        def backward_group(size):
+            step_loss = 0.0
+            for offset in range(0,len(group),size):
+                batch=group[offset:offset+size]
+                # Reuse a small set of padded shapes to reduce allocator fragmentation.
+                width=min(job.get('max_seq_length', MAX_TOKENS), ((max(len(tokens) for tokens,_ in batch)+63)//64)*64)
+                ids=torch.full((len(batch),width),pad_id,dtype=torch.long,device=device)
+                targets=torch.full((len(batch),width),-100,dtype=torch.long,device=device)
+                mask=torch.zeros((len(batch),width),dtype=torch.long,device=device)
+                count=0
+                for index,(tokens,labels) in enumerate(batch):
+                    ids[index,:len(tokens)]=torch.tensor(tokens,device=device)
+                    targets[index,:len(labels)]=torch.tensor(labels,device=device)
+                    mask[index,:len(tokens)]=1
+                    count+=sum(token != -100 for token in labels)
+                loss=model(input_ids=ids,attention_mask=mask,labels=targets).loss
+                if not torch.isfinite(loss): raise RuntimeError('Training loss is non-finite')
+                weight=count/total_targets
+                (loss*weight).backward()
+                step_loss+=loss.item()*weight
+            return step_loss
+        while True:
+            optimizer.zero_grad(set_to_none=True)
+            retry = False
+            try:
+                step_loss = backward_group(microbatch_size)
+            except torch.OutOfMemoryError:
+                if not auto_batch or microbatch_size <= 1:
+                    raise
+                microbatch_size=max(1,microbatch_size//2)
+                retry=True
+            if not retry: break
+            optimizer.zero_grad(set_to_none=True)
+            gc.collect()
+            if api is not None:
+                api.empty_cache()
+                api.set_rng_state(gpu_rng)
+            torch.set_rng_state(cpu_rng)
+            print(json.dumps({'event':'batch_size_reduced','step':step,'batch_size':microbatch_size,'effective_batch_size':len(group),'message':'Retrying the current optimizer step'}),flush=True)
         torch.nn.utils.clip_grad_norm_(model.parameters(),1.0)
         lr_used=optimizer.param_groups[0]['lr']
         optimizer.step(); scheduler.step()
-        del loss, ids, targets, mask
         released=release_unused_cache(device,step)
-        print(json.dumps({'step':step,'loss':round(step_loss,5),'learning_rate':lr_used,'gpu_cache_released':released,**memory_metrics(device)}),flush=True)
+        print(json.dumps({'step':step,'loss':round(step_loss,5),'learning_rate':lr_used,'microbatch_size':microbatch_size,'gpu_cache_released':released,**memory_metrics(device)}),flush=True)
         if step % settings['eval_interval']==0 or step==steps:
             latest_loss=evaluate(torch,model,encoded['valid'],device)
             latest_step=step
             if latest_loss < best_loss:
                 best_loss=latest_loss; best_step=step
+            if latest_loss < patience_best - min_delta:
+                patience_best=latest_loss; stale_validations=0
+            else:
+                stale_validations+=1
             model.save_pretrained(output/f'checkpoint-{step}',safe_serialization=True)
             state={'best_step':best_step,'latest_step':latest_step,'best_validation_loss':best_loss,
                    'latest_validation_loss':latest_loss,'policy':settings['checkpoint_policy']}
             tmp=output/'checkpoint-state.json.tmp'; tmp.write_text(json.dumps(state)); os.replace(tmp,output/'checkpoint-state.json')
             print(json.dumps({'event':'checkpoint','step':step,'validation_loss':latest_loss,'best_step':best_step,'best_validation_loss':best_loss}),flush=True)
+            if patience and stale_validations >= patience and step < steps:
+                stopped_early=True
+                print(json.dumps({'event':'early_stopping','step':step,'best_step':best_step,'validation_loss':latest_loss,'patience':patience}),flush=True)
+                break
             model.train()
-    if latest_step != steps or best_step is None:
+    if (latest_step != steps and not stopped_early) or best_step is None:
         raise RuntimeError('Training did not complete its planned optimizer steps')
-    selected=best_step if settings['checkpoint_policy']=='best_latest' else latest_step
+    selected=best_step if settings['checkpoint_policy']=='best_latest' or stopped_early else latest_step
     shutil.copytree(output/f'checkpoint-{selected}',output/'adapter')
-    write_manifest(output,job,settings,best_loss if settings['checkpoint_policy']=='best_latest' else latest_loss,
+    selected_loss=best_loss if selected==best_step else latest_loss
+    write_manifest(output,job,settings,selected_loss,
                    best_step=best_step,best_validation_loss=best_loss,latest_step=latest_step,
-                   latest_validation_loss=latest_loss,selected_checkpoint=selected)
-    print(json.dumps({'status':'completed','validation_loss':best_loss if settings['checkpoint_policy']=='best_latest' else latest_loss,
+                   latest_validation_loss=latest_loss,selected_checkpoint=selected,completed_steps=latest_step,stopped_early=stopped_early,final_microbatch_size=microbatch_size)
+    print(json.dumps({'status':'completed','validation_loss':selected_loss,'stopped_early':stopped_early,'completed_steps':latest_step,
                       'best_step':best_step,'best_validation_loss':best_loss,'latest_step':latest_step}),flush=True)
 
 

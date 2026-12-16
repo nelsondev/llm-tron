@@ -38,6 +38,13 @@ class TrainingOptionsTest(unittest.TestCase):
         for key,value in [('batch_size',0),('gradient_accumulation_steps',33),('warmup_ratio',float('nan')),('scheduler','unknown'),('checkpoint_policy','discard')]:
             with self.subTest(key=key),self.assertRaises(ValueError): self.options(**{key:value})
 
+    def test_auto_training_options_are_validated(self):
+        options=self.options(auto_batch_size=True,early_stopping_patience=3,early_stopping_min_delta=.01)
+        self.assertTrue(options['auto_batch_size']);self.assertEqual(options['early_stopping_patience'],3)
+        self.assertEqual(self.options()['early_stopping_patience'],0)
+        for changes in ({'auto_batch_size':'yes'},{'early_stopping_patience':21},{'early_stopping_min_delta':float('nan')}):
+            with self.assertRaises(ValueError): self.options(**changes)
+
     def test_schedule_warms_and_decays(self):
         self.assertLess(plan.lr_multiplier(0,100,5,'cosine'),plan.lr_multiplier(4,100,5,'cosine'))
         self.assertTrue(math.isclose(plan.lr_multiplier(100,100,5,'cosine'),0,abs_tol=1e-12))

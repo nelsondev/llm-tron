@@ -99,7 +99,7 @@ def claim_next(db, worker_capabilities=None):
     rows = db.execute("SELECT split,snapshot FROM version_examples WHERE version_id=? AND split IN ('train','valid') ORDER BY example_id", (run['version_id'],)).fetchall()
     config = json.loads(run['config'])
     return {'attempt_id': cur.lastrowid, 'lease': token, 'run': dict(run),
-            'model_revision': config.get('model_revision'), 'system_prompt': config.get('system_prompt', ''), 'max_seq_length': config.get('max_seq_length', 512), 'evaluation_samples': config.get('evaluation_samples', 8), 'settings': {key: config[key] for key in ('steps','lora_rank','learning_rate','seed','settings_version','budget_mode','batch_size','gradient_accumulation_steps','epochs','lora_alpha','lora_dropout','weight_decay','scheduler','warmup_ratio','eval_interval','checkpoint_policy') if key in config},
+            'model_revision': config.get('model_revision'), 'system_prompt': config.get('system_prompt', ''), 'max_seq_length': config.get('max_seq_length', 512), 'evaluation_samples': config.get('evaluation_samples', 8), 'settings': {key: config[key] for key in ('steps','lora_rank','learning_rate','seed','settings_version','budget_mode','batch_size','gradient_accumulation_steps','epochs','lora_alpha','lora_dropout','weight_decay','scheduler','warmup_ratio','eval_interval','checkpoint_policy','auto_batch_size','early_stopping_patience','early_stopping_min_delta') if key in config},
             'dataset': [{'split': row['split'], 'example': json.loads(row['snapshot'])} for row in rows]}
 
 

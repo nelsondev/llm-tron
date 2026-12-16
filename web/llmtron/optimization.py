@@ -17,6 +17,10 @@ def install(db):
         PRIMARY KEY(study_id,number))''')
     if 'pruned_at_step' not in {r['name'] for r in db.execute('PRAGMA table_info(optimization_trials)')}:
         db.execute('ALTER TABLE optimization_trials ADD COLUMN pruned_at_step INTEGER')
+    columns={r['name'] for r in db.execute('PRAGMA table_info(optimization_studies)')}
+    if 'time_limit_seconds' not in columns: db.execute('ALTER TABLE optimization_studies ADD COLUMN time_limit_seconds INTEGER')
+    if 'started_at' not in columns: db.execute('ALTER TABLE optimization_studies ADD COLUMN started_at TEXT')
+    if 'completion_reason' not in columns: db.execute('ALTER TABLE optimization_studies ADD COLUMN completion_reason TEXT')
 
 
 def create(db, project_id, source_id, name, data):
@@ -29,6 +33,9 @@ def create(db, project_id, source_id, name, data):
     if not isinstance(data, dict):
         raise ValueError('Provide optimization settings')
     limit, space = data.get('trial_limit'), data.get('space')
+    time_limit=data.get('time_limit_seconds')
+    if time_limit is not None and (type(time_limit) is not int or not 300 <= time_limit <= 604800):
+        raise ValueError('Time budget must be between 5 minutes and 7 days')
     if type(limit) is not int or not 2 <= limit <= 96:
         raise ValueError('Choose between 2 and 96 trials')
     if not isinstance(space, dict) or not space or set(space) - {'steps', 'learning_rate', 'lora_rank', 'lora_dropout', 'weight_decay'}:
@@ -48,7 +55,7 @@ def create(db, project_id, source_id, name, data):
         raise ValueError('Optimization requires the new training settings')
     if not db.execute("SELECT 1 FROM version_examples WHERE version_id=? AND split='valid'", (source['version_id'],)).fetchone():
         raise ValueError('Optimization requires validation examples')
-    return db.execute('INSERT INTO optimization_studies(project_id,source_run_id,name,search_space,trial_limit) VALUES (?,?,?,?,?)', (project_id, source_id, name.strip(), canonical(normalized), limit)).lastrowid
+    return db.execute('INSERT INTO optimization_studies(project_id,source_run_id,name,search_space,trial_limit,time_limit_seconds) VALUES (?,?,?,?,?,?)', (project_id, source_id, name.strip(), canonical(normalized), limit,time_limit)).lastrowid
 
 
 def details(db, project_id, study_id):
@@ -93,7 +100,7 @@ def start(db, project_id, study_id):
     source = db.execute('SELECT * FROM runs WHERE id=?', (group['study']['source_run_id'],)).fetchone()
     if not db.execute('SELECT 1 FROM versions WHERE id=? AND project_id=? AND deleted_at IS NULL', (source['version_id'], project_id)).fetchone():
         raise ValueError('Dataset snapshot is no longer available')
-    db.execute("UPDATE optimization_studies SET state='running' WHERE id=?", (study_id,))
+    db.execute("UPDATE optimization_studies SET state='running',started_at=CURRENT_TIMESTAMP WHERE id=?", (study_id,))
 
 
 def cancel(db, project_id, study_id):
@@ -112,8 +119,9 @@ def schedule(db):
     for study in db.execute("SELECT * FROM optimization_studies WHERE state='running' AND deleted_at IS NULL ORDER BY id").fetchall():
         group = details(db, study['project_id'], study['id']); trials = group['trials']
         if any(t['status'] in ('draft','queued','preparing','running','cancelling') for t in trials): continue
-        if len(trials) >= study['trial_limit']:
-            db.execute("UPDATE optimization_studies SET state='completed' WHERE id=?", (study['id'],)); continue
+        expired=study['time_limit_seconds'] is not None and study['started_at'] is not None and db.execute("SELECT datetime(?) <= datetime('now', '-' || ? || ' seconds')",(study['started_at'],study['time_limit_seconds'])).fetchone()[0]
+        if expired or len(trials) >= study['trial_limit']:
+            db.execute("UPDATE optimization_studies SET state='completed',completion_reason=? WHERE id=?", ('time_budget' if expired else 'trial_limit',study['id'])); continue
         import optuna
         optuna.logging.set_verbosity(optuna.logging.WARNING)
         space = group['study']['search_space']
@@ -170,6 +178,11 @@ def maybe_prune(db, attempt_id, events):
     if not row: return
     config=json.loads(row['config']); current=intermediate_values(db,row['run_id'])
     if not current or max(current)>=config.get('steps',0): return
+    patience=config.get('early_stopping_patience',0); reference=float('inf'); stale=0
+    for loss in (current[key] for key in sorted(current)):
+        if loss < reference - config.get('early_stopping_min_delta',0): reference=loss; stale=0
+        else: stale+=1
+    if patience and stale>=patience: return  # The trainer is completing with its best checkpoint.
     group=details(db,row['project_id'],row['study_id'])
     completed=[t for t in group['trials'] if t['status']=='completed' and t['validation_loss'] is not None]
     if len(completed)<3: return

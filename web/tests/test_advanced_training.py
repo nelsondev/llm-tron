@@ -60,6 +60,51 @@ class AdvancedTrainingTest(unittest.TestCase):
             self.assertEqual([e['step'] for e in events if 'loss' in e],[1,2,3,4,5,6])
             self.assertEqual([e['step'] for e in events if e.get('event')=='checkpoint'],[2,4,6])
 
+    def test_auto_batch_retries_and_preserves_effective_batch(self):
+        class OOMModel(TinyModel):
+            def __init__(self): super().__init__(); self.seen=[]
+            def forward(self,input_ids,labels,attention_mask=None):
+                self.seen.append(len(input_ids))
+                if len(input_ids)>1 and self.seen.count(2)==2: raise torch.OutOfMemoryError('synthetic OOM after a partial backward')
+                return super().forward(input_ids,labels,attention_mask)
+        with tempfile.TemporaryDirectory() as tmp:
+            output=Path(tmp)/'output';output.mkdir();model=OOMModel()
+            examples=[([1,2,3],[-100,2,3]) for _ in range(4)]
+            settings={'settings_version':2,'budget_mode':'steps','epochs':1,'steps':2,'batch_size':2,
+                      'gradient_accumulation_steps':2,'lora_rank':2,'lora_alpha':4,'lora_dropout':.05,
+                      'learning_rate':.0001,'weight_decay':.01,'scheduler':'constant','warmup_ratio':0,
+                      'eval_interval':2,'checkpoint_policy':'best_latest','seed':42,'auto_batch_size':True}
+            job={'model':'example/model','revision':'a'*40,'max_seq_length':512,'system_prompt':''}
+            stream=io.StringIO()
+            with patch('device.memory_metrics',return_value={'gpu_peak_bytes':0}),contextlib.redirect_stdout(stream):
+                trainer.train_advanced(torch,model,SimpleNamespace(pad_token_id=0,eos_token_id=1),{'train':examples,'valid':examples[:1]},settings,'cpu',output,job,[])
+            events=[json.loads(line) for line in stream.getvalue().splitlines()]
+            reduced=next(e for e in events if e.get('event')=='batch_size_reduced')
+            self.assertEqual((reduced['batch_size'],reduced['effective_batch_size']),(1,4))
+            self.assertEqual(json.loads((output/'manifest.json').read_text())['final_microbatch_size'],1)
+            self.assertEqual(model.seen.count(2),2)
+            self.assertEqual(model.seen.count(1),9) # Eight training examples plus validation.
+            baseline=TinyModel();baseline_output=Path(tmp)/'baseline';baseline_output.mkdir()
+            baseline_settings={**settings,'batch_size':1,'gradient_accumulation_steps':4,'auto_batch_size':False}
+            with patch('device.memory_metrics',return_value={'gpu_peak_bytes':0}),contextlib.redirect_stdout(io.StringIO()):
+                trainer.train_advanced(torch,baseline,SimpleNamespace(pad_token_id=0,eos_token_id=1),{'train':examples,'valid':examples[:1]},baseline_settings,'cpu',baseline_output,job,[])
+            self.assertTrue(torch.allclose(model.weight,baseline.weight,rtol=1e-6,atol=1e-7))
+
+    def test_early_stopping_keeps_best_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output=Path(tmp)/'output';output.mkdir()
+            examples=[([1,2,3],[-100,2,3]) for _ in range(4)]
+            settings={'settings_version':2,'budget_mode':'steps','epochs':1,'steps':8,'batch_size':1,
+                      'gradient_accumulation_steps':1,'lora_rank':2,'lora_alpha':4,'lora_dropout':.05,
+                      'learning_rate':.0001,'weight_decay':.01,'scheduler':'constant','warmup_ratio':0,
+                      'eval_interval':1,'checkpoint_policy':'all','seed':42,'early_stopping_patience':2,'early_stopping_min_delta':0}
+            job={'model':'example/model','revision':'a'*40,'max_seq_length':512,'system_prompt':''}
+            with patch('device.memory_metrics',return_value={'gpu_peak_bytes':0}),patch.object(trainer,'evaluate',side_effect=[1.0,.9,.91,.92]),contextlib.redirect_stdout(io.StringIO()):
+                trainer.train_advanced(torch,TinyModel(),SimpleNamespace(pad_token_id=0,eos_token_id=1),{'train':examples,'valid':examples[:1]},settings,'cpu',output,job,[])
+            manifest=json.loads((output/'manifest.json').read_text())
+            self.assertTrue(manifest['stopped_early']);self.assertEqual(manifest['completed_steps'],4)
+            self.assertEqual(manifest['selected_checkpoint'],2);self.assertEqual(manifest['validation_loss'],.9)
+
     def test_checkpoint_retention_uploads_before_pruning_and_keeps_local_pair(self):
         from safetensors.torch import save_file
         import os

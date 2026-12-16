@@ -37,7 +37,12 @@ def advanced_options(config, training_examples):
     policy = config.get('checkpoint_policy', 'best_latest')
     if policy not in ('best_latest', 'all'):
         raise ValueError('Choose a valid checkpoint policy')
-    return {'settings_version':2, 'budget_mode':mode, 'batch_size':batch,
+    auto_batch=config.get('auto_batch_size',False)
+    if type(auto_batch) is not bool: raise ValueError('Automatic batch recovery must be enabled or disabled')
+    patience=integer('early_stopping_patience',0,0,20)
+    min_delta=number('early_stopping_min_delta',0,0,1)
+    return {'settings_version':2, 'budget_mode':mode, 'auto_batch_size':auto_batch,
+            'early_stopping_patience':patience, 'early_stopping_min_delta':min_delta, 'batch_size':batch,
             'gradient_accumulation_steps':accumulation, 'epochs':epochs, 'steps':steps,
             'lora_alpha':integer('lora_alpha', 16, 1, 256),
             'lora_dropout':number('lora_dropout', .05, 0, .5),

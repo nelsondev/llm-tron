@@ -5,6 +5,7 @@ import hashlib
 import os
 import mimetypes
 import re
+import statistics
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -13,7 +14,7 @@ from urllib.error import URLError
 
 from .training_options import advanced_options
 from .store import database, require_project, project_data, example_data, import_examples, create_version, canonical
-from . import jobs, tasks, sweeps, optimization, worker_auth, activity_progress
+from . import jobs, tasks, optimization, worker_auth, activity_progress
 from .model_search import search_models
 from .export_dataset import export_version
 from .validation import validate_label
@@ -431,38 +432,6 @@ def handler_for(db_path):
                         db.execute('UPDATE optimization_studies SET deleted_at=CURRENT_TIMESTAMP WHERE id=?', (sid,)); db.commit()
                         return self.send_json(200, {'ok': True})
                     raise LookupError('Not found')
-                match_sweep = re.fullmatch(r'/api/v1/projects/(\d+)/sweeps(?:/(\d+)(?:/(queue|cancel))?)?', path)
-                if match_sweep:
-                    pid, sid, action = match_sweep.groups()
-                    require_project(db, pid)
-                    sweeps.install(db)
-                    if method == 'GET' and not sid:
-                        return self.send_json(200, {'sweeps': [dict(row) for row in db.execute('SELECT * FROM sweeps WHERE project_id=? AND deleted_at IS NULL ORDER BY id DESC', (pid,))]})
-                    if method == 'GET' and sid and not action:
-                        return self.send_json(200, sweeps.details(db, pid, sid))
-                    if method == 'POST' and not sid:
-                        sid = sweeps.create(db, pid, self.read_json())
-                        db.commit()
-                        return self.send_json(201, sweeps.details(db, pid, sid))
-                    if method == 'DELETE' and sid and not action:
-                        group = sweeps.details(db, pid, sid)
-                        if any(r['status'] in ('queued','preparing','running','cancelling') for r in group['runs']):
-                            raise ValueError('Cancel the sweep and wait for active runs to stop before removing it')
-                        db.execute('UPDATE sweeps SET deleted_at=CURRENT_TIMESTAMP WHERE id=? AND project_id=?', (sid,pid))
-                        db.commit()
-                        return self.send_json(200, {'ok': True})
-                    if method == 'POST' and sid and action:
-                        self.read_json()
-                        if not training_enabled:
-                            return self.send_json(503, {'error': 'Training is disabled'})
-                        if action == 'queue':
-                            db.commit(); db.execute('BEGIN IMMEDIATE')
-                            sweeps.queue(db, pid, sid)
-                        else:
-                            sweeps.cancel(db, pid, sid)
-                        db.commit()
-                        return self.send_json(200, sweeps.details(db, pid, sid))
-                    raise LookupError('Not found')
                 match_action = re.fullmatch(r'/api/v1/projects/(\d+)/runs/(\d+)/(queue|cancel|rerun)', path)
                 if match_action and method == 'POST':
                     if not training_enabled:
@@ -477,7 +446,7 @@ def handler_for(db_path):
                         if not old: raise LookupError('Run not found')
                         if old['status'] not in ('completed','failed','interrupted','cancelled'):
                             raise ValueError('Only finished runs can be run again')
-                        if old['base_model'] != 'HuggingFaceTB/SmolLM2-135M-Instruct' and json.loads(old['config']).get('worker_capability') != 'dynamic_model_v1':
+                        if old['base_model'] != 'HuggingFaceTB/SmolLM2-135M-Instruct' and json.loads(old['config']).get('worker_capability') not in ('dynamic_model_v1','advanced_training_v1','auto_training_v1'):
                             raise ValueError('This model requires a dynamically compatible worker')
                         cur = db.execute("INSERT INTO runs(project_id,version_id,name,base_model,config,status) VALUES (?,?,?,?,?,'draft')", (project_id,old['version_id'],(old['name'][:112] + ' · retry'),old['base_model'],old['config']))
                         jobs.queue_run(db,project_id,cur.lastrowid)
@@ -488,7 +457,7 @@ def handler_for(db_path):
                         if run is None:
                             raise LookupError('Run not found')
                         run_config = json.loads(run['config'])
-                        if run['base_model'] != 'HuggingFaceTB/SmolLM2-135M-Instruct' and run_config.get('worker_capability') != 'dynamic_model_v1':
+                        if run['base_model'] != 'HuggingFaceTB/SmolLM2-135M-Instruct' and run_config.get('worker_capability') not in ('dynamic_model_v1','advanced_training_v1','auto_training_v1'):
                             raise ValueError('This model requires a dynamically compatible worker')
                         jobs.queue_run(db, project_id, run_id)
                     else:
@@ -519,7 +488,7 @@ def handler_for(db_path):
                         events = db.execute('SELECT e.message FROM job_events e JOIN job_attempts a ON a.id=e.attempt_id WHERE a.run_id=? ORDER BY e.id DESC LIMIT 100',(active_run['id'],)).fetchall()
                         run_info = dict(active_run); config = json.loads(run_info.pop('config')); run_info['steps'] = config.get('steps', 10)
                         messages = [e['message'] for e in reversed(events)]
-                        sweeps.install(db); optimization.install(db)
+                        optimization.install(db)
                         run_info['group'] = activity_progress.group_progress(db, active_run['id'])
                         run_info['current_step'] = activity_progress.latest_step(db, active_run['id'], messages)
                         info['activity'] = {'type':'training', **run_info, 'events':messages}
@@ -568,6 +537,26 @@ def handler_for(db_path):
                         cur = db.execute('INSERT INTO projects (name,description,task_type) VALUES (?,?,?)', values)
                         db.commit()
                         return self.send_json(201, dict(require_project(db, cur.lastrowid)))
+                estimate_match = re.fullmatch(r'/api/v1/projects/(\d+)/training-estimate', path)
+                if estimate_match and method == 'GET':
+                    pid=int(estimate_match.group(1)); require_project(db,pid); jobs.install(db)
+                    model=parse_qs(parsed.query).get('model',[''])[0]
+                    if not model or len(model)>300: raise ValueError('Choose a model')
+                    rates=[]
+                    rows=db.execute("""SELECT a.id,a.created_at,a.updated_at,r.config,
+                        (julianday(a.updated_at)-julianday(a.created_at))*86400 AS seconds
+                        FROM job_attempts a JOIN runs r ON r.id=a.run_id
+                        WHERE r.project_id=? AND r.base_model=? AND r.deleted_at IS NULL AND a.state='completed'
+                        ORDER BY a.id DESC LIMIT 10""",(pid,model)).fetchall()
+                    for row in rows:
+                        settings=json.loads(row['config']);steps=settings.get('steps');seconds=row['seconds']
+                        for event in db.execute("SELECT message FROM job_events WHERE attempt_id=? AND kind='log' AND instr(message, '\"completed_steps\"')>0 ORDER BY id DESC LIMIT 1",(row['id'],)):
+                            try:
+                                event_steps=json.loads(event['message']).get('completed_steps')
+                                if type(event_steps) is int and event_steps>0: steps=event_steps
+                            except (ValueError,TypeError,AttributeError): pass
+                        if type(steps) is int and steps>0 and seconds and seconds>0: rates.append(seconds/steps)
+                    return self.send_json(200,{'seconds_per_step':statistics.median(rates) if rates else None,'samples':len(rates)})
                 match = re.fullmatch(r'/api/v1/projects/(\d+)(?:/(examples|imports|versions|runs|context|heldout|prompts|summary)(?:/(\d+))?)?', path)
                 if not match:
                     raise LookupError('Not found')
@@ -749,8 +738,8 @@ def handler_for(db_path):
                     return self.send_json(200,{'ok':True})
                 if resource == 'runs' and not item_id:
                     if method == 'GET':
-                        sweeps.install(db); optimization.install(db)
-                        rows = db.execute('SELECT r.*, (SELECT sr.sweep_id FROM sweep_runs sr JOIN sweeps s ON s.id=sr.sweep_id WHERE sr.run_id=r.id AND s.deleted_at IS NULL LIMIT 1) AS sweep_id, (SELECT ot.study_id FROM optimization_trials ot JOIN optimization_studies os ON os.id=ot.study_id WHERE ot.run_id=r.id AND os.deleted_at IS NULL LIMIT 1) AS optimization_id FROM runs r WHERE r.project_id=? AND r.deleted_at IS NULL ORDER BY r.id DESC', (pid,))
+                        optimization.install(db)
+                        rows = db.execute('SELECT r.*, (SELECT ot.study_id FROM optimization_trials ot JOIN optimization_studies os ON os.id=ot.study_id WHERE ot.run_id=r.id AND os.deleted_at IS NULL LIMIT 1) AS optimization_id FROM runs r WHERE r.project_id=? AND r.deleted_at IS NULL ORDER BY r.id DESC', (pid,))
                         return self.send_json(200, {'runs': [dict(r) for r in rows]})
                     if method == 'POST':
                         data = self.read_json()
@@ -804,7 +793,7 @@ def handler_for(db_path):
                         advanced = advanced_options(data.get('config', {}), train_count)
                         if advanced:
                             config.update(advanced)
-                            config['worker_capability'] = 'advanced_training_v1'
+                            config['worker_capability'] = 'auto_training_v1' if advanced['auto_batch_size'] or advanced['early_stopping_patience'] else 'advanced_training_v1'
                         if source:
                             original = json.loads(source['config'])
                             for key in ('batch_size','gradient_checkpointing','lora_dropout','precision','max_new_tokens','trainer','worker','prompt_format'):
@@ -825,33 +814,18 @@ def handler_for(db_path):
                             if original.get('prompt_format'): config['prompt_format'] = original['prompt_format']
                         if selected_model:
                             config['model_revision'] = selected_model['revision']
-                            config['worker_capability'] = 'advanced_training_v1' if advanced else 'dynamic_model_v1'
+                            config['worker_capability'] = ('auto_training_v1' if advanced and (advanced['auto_batch_size'] or advanced['early_stopping_patience']) else 'advanced_training_v1') if advanced else 'dynamic_model_v1'
                         limit_row = db.execute("SELECT value FROM app_settings WHERE key='max_sequence_length'").fetchone()
                         if limit_row and config.get('max_seq_length',512) > int(limit_row['value']):
                             raise ValueError('Sequence length exceeds the workspace GPU limit in settings')
                         optimization_data = data.get('optimization')
-                        sweep_grid = data.get('sweep_grid')
-                        if optimization_data is not None and sweep_grid is not None: raise ValueError('Choose one training workflow')
-                        if sweep_grid is not None:
-                            if not isinstance(sweep_grid, dict) or not sweep_grid:
-                                raise ValueError('Select at least one parameter to sweep')
-                            if advanced and advanced['budget_mode'] == 'epochs' and 'steps' in sweep_grid:
-                                raise ValueError('Choose step-based training to vary steps in a sweep')
-                            if limit_row and any(v > int(limit_row['value']) for v in sweep_grid.get('max_seq_length', []) if type(v) is int):
-                                raise ValueError('Sweep sequence length exceeds the workspace GPU limit in settings')
-                            sweeps.install(db); jobs.install(db)
+                        if data.get('sweep_grid') is not None:
+                            raise ValueError('Parameter sweeps are no longer supported; use Auto train')
                         cur = db.execute('INSERT INTO runs (project_id,version_id,name,base_model,config,status) VALUES (?,?,?,?,?,?)', (pid, vid, name.strip(), model.strip(), canonical(config), 'draft'))
                         if optimization_data is not None:
                             sid = optimization.create(db, pid, cur.lastrowid, name.strip(), optimization_data)
                             db.execute('UPDATE runs SET deleted_at=CURRENT_TIMESTAMP WHERE id=?', (cur.lastrowid,))
                             result = optimization.details(db, pid, sid); db.commit()
-                            return self.send_json(201, result)
-                        if sweep_grid is not None:
-                            sid = sweeps.create(db, pid, {'name':name.strip(), 'source_run_id':cur.lastrowid, 'grid':sweep_grid})
-                            # Keep the source for provenance without presenting an extra standalone run.
-                            db.execute('UPDATE runs SET deleted_at=CURRENT_TIMESTAMP WHERE id=?', (cur.lastrowid,))
-                            result = sweeps.details(db, pid, sid)
-                            db.commit()
                             return self.send_json(201, result)
                         db.commit()
                         return self.send_json(201, dict(db.execute('SELECT * FROM runs WHERE id=?', (cur.lastrowid,)).fetchone()))
@@ -878,7 +852,7 @@ def handler_for(db_path):
 def main():
     db_path = Path(os.environ.get('LLM_TRON_DATA_DIR', Path.home() / '.local/share/llm-tron')) / 'llm-tron.sqlite3'
     with database(db_path) as db:
-        jobs.install(db); tasks.install(db); sweeps.install(db); optimization.install(db)
+        jobs.install(db); tasks.install(db); optimization.install(db)
     host = os.environ.get('LLM_TRON_HOST', '127.0.0.1')
     port = int(os.environ.get('LLM_TRON_PORT', '8765'))
     print(f'LLM-Tron listening on http://{host}:{port} (data: {db_path})', flush=True)

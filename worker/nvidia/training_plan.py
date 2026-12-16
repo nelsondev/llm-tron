@@ -19,6 +19,9 @@ def validate(settings, train_count):
     batch=integer('batch_size', 1, 8); accumulation=integer('gradient_accumulation_steps', 1, 32)
     epochs=integer('epochs', 1, 100); steps=integer('steps', 1, 10000)
     integer('lora_alpha', 1, 256); integer('eval_interval', 1, 10000)
+    if 'early_stopping_patience' in settings: integer('early_stopping_patience',0,20)
+    if 'early_stopping_min_delta' in settings: number('early_stopping_min_delta',0,1)
+    if 'auto_batch_size' in settings and type(settings['auto_batch_size']) is not bool: raise ValueError('Invalid auto_batch_size')
     number('lora_dropout', 0, .5); number('warmup_ratio', 0, .5); number('weight_decay', 0, 1)
     if settings.get('scheduler') not in ('constant', 'linear', 'cosine'):
         raise ValueError('Invalid scheduler')

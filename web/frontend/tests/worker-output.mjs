@@ -2,6 +2,8 @@ import assert from 'node:assert/strict'
 import { formatWorkerEvent, workerOutput, workerTerminalStats } from '../src/worker-output.js'
 assert.equal(formatWorkerEvent('{"step":2,"loss":0.5}'),'step 2 · loss 0.5')
 assert.equal(formatWorkerEvent('worker output'),'worker output')
+assert.equal(formatWorkerEvent('{"event":"batch_size_reduced","step":4,"batch_size":1}'),'microbatch reduced to 1 · retry step 4')
+assert.equal(formatWorkerEvent('{"event":"early_stopping","step":9,"best_step":6}'),'early stop · step 9 · best 6')
 assert.equal(formatWorkerEvent('{"step":1,"loss":0.5,"gpu_peak_bytes":1048576,"gpu_reserved_peak_bytes":2097152,"gpu_device_used_bytes":3145728}'),'step 1 · loss 0.5 · peak tensors 1 MiB · peak reserved 2 MiB · runtime used 3 MiB')
 assert.equal(formatWorkerEvent('{"event":"checkpoint","step":60,"validation_loss":0.5,"best_step":60}'),'checkpoint 60 · validation loss 0.5 · best step 60')
 assert.equal(formatWorkerEvent('{"event":"validation_progress","completed":2,"total":4}'),'validation: 2 / 4')
@@ -20,5 +22,4 @@ assert.equal(workerTerminalStats({state:'online',details:{gpus:[{memory_estimate
 const groupStats=workerTerminalStats({state:'online',activity:{type:'training',steps:100,current_step:45,events:[],group:{kind:'optuna',completed:3,total:20}}})
 assert.equal(groupStats.group.percent,15)
 assert.equal(groupStats.steps.percent,45)
-assert.equal(workerTerminalStats({state:'online',activity:{group:{kind:'sweep',completed:5,total:10}}}).group.percent,50)
-assert.equal(workerTerminalStats({state:'offline',activity:{group:{kind:'sweep',completed:5,total:10}}}).group,null)
+assert.equal(workerTerminalStats({state:'offline',activity:{group:{kind:'optuna',completed:5,total:10}}}).group,null)

@@ -21,7 +21,7 @@ from sqlalchemy.exc import IntegrityError
 
 from .app import handler_for
 from .store import database
-from . import jobs, tasks, sweeps, optimization, worker_auth
+from . import jobs, tasks, optimization, worker_auth
 from http.server import ThreadingHTTPServer
 
 
@@ -399,7 +399,7 @@ def main():
     root=Path(os.environ.get('LLM_TRON_DATA_DIR',Path.home()/'.local/share/llm-tron'))
     # Apply schema upgrades before concurrent requests can race on ALTER TABLE.
     with database(root/'llm-tron.sqlite3') as db:
-        jobs.install(db); tasks.install(db); sweeps.install(db); optimization.install(db)
+        jobs.install(db); tasks.install(db); optimization.install(db)
     core=ThreadingHTTPServer(('127.0.0.1',0),handler_for(root/'llm-tron.sqlite3'))
     threading.Thread(target=core.serve_forever,daemon=True).start()
     gateway=create_gateway(root,core.server_address)

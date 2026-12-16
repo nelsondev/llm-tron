@@ -2,6 +2,8 @@ export function formatWorkerEvent(message) {
   try {
     const e=JSON.parse(message)
     if(!e || typeof e!=='object') return String(message)
+    if(e.event==='batch_size_reduced') return `microbatch reduced to ${e.batch_size} · retry step ${e.step}`
+    if(e.event==='early_stopping') return `early stop · step ${e.step} · best ${e.best_step}`
     if(e.event==='checkpoint') return `checkpoint ${e.step} · validation loss ${e.validation_loss} · best step ${e.best_step}`
     if(e.step != null) {
       const loss=Number.isFinite(e.loss)?` · loss ${e.loss}`:''
@@ -26,7 +28,7 @@ export function workerTerminalStats(worker) {
   const activity=worker.activity
   let steps=null, group=null
   const g=activity?.group
-  if (['sweep','optuna'].includes(g?.kind) && Number.isInteger(g.completed) && g.completed>=0 && Number.isInteger(g.total) && g.total>0)
+  if (g?.kind==='optuna' && Number.isInteger(g.completed) && g.completed>=0 && Number.isInteger(g.total) && g.total>0)
     group={...g,percent:Math.max(0,Math.min(100,Math.round(g.completed/g.total*100)))}
   if (activity?.type==='training' && Number.isFinite(activity.steps) && activity.steps>0) {
     let current=Number.isInteger(activity.current_step) && activity.current_step>=0 ? activity.current_step : null

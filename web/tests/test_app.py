@@ -9,7 +9,7 @@ from pathlib import Path
 
 from llmtron.app import handler_for
 from llmtron.store import database, canonical
-from llmtron import tasks
+from llmtron import tasks, jobs
 
 
 class FakeSocket:
@@ -50,11 +50,6 @@ class ProjectAPITest(unittest.TestCase):
             for n in range(4): self.request('POST',base+'/examples',{'input':str(n),'output':'answer'})
             _,version=self.request('POST',base+'/versions',{'name':'v'})
             _,run=self.request('POST',base+'/runs',{'name':'first','base_model':'HuggingFaceTB/SmolLM2-135M-Instruct','version_id':version['id']})
-            status,group=self.request('POST',base+'/sweeps',{'name':'grid','source_run_id':run['id'],'grid':{'steps':[10,20]}})
-            self.assertEqual(status,201); sid=group['sweep']['id']; self.assertEqual(len(group['runs']),2)
-            status,listed=self.request('GET',base+'/runs'); self.assertEqual(sum(x.get('sweep_id')==sid for x in listed['runs']),2)
-            self.assertEqual(self.request('DELETE',base+f'/sweeps/{sid}')[0],200)
-            status,listed=self.request('GET',base+'/runs'); self.assertEqual(len(listed['runs']),3);self.assertTrue(all(x.get('sweep_id') is None for x in listed['runs']))
             self.assertEqual(self.request('POST',base+f"/runs/{run['id']}/queue",{})[0],200)
             self.assertEqual(self.request('POST',base+f"/runs/{run['id']}/cancel",{})[0],200)
             status,retry=self.request('POST',base+f"/runs/{run['id']}/rerun",{})
@@ -77,10 +72,10 @@ class ProjectAPITest(unittest.TestCase):
             self.assertEqual(stats['daily'][-1]['evaluations'],1)
             self.assertEqual(stats['review_states'],[{'name':'unreviewed','count':4}])
             self.assertEqual(sum(x['count'] for x in stats['snapshot_splits']),4)
-            self.assertEqual(sum(x['count'] for x in stats['run_states']),4)
-            self.assertEqual(sum(x['count'] for x in stats['model_runs']),4)
+            self.assertEqual(sum(x['count'] for x in stats['run_states']),2)
+            self.assertEqual(sum(x['count'] for x in stats['model_runs']),2)
             self.assertEqual({x['name']:x['count'] for x in stats['evaluation_states']},{'completed':1,'queued':1})
-            self.assertEqual(len(stats['recent_runs']),4)
+            self.assertEqual(len(stats['recent_runs']),2)
             self.assertTrue(all(day['examples']==0 for day in stats['daily'][:-1]))
             partial={}
             for part in ('overview','activity','breakdown'):
@@ -152,57 +147,15 @@ class ProjectAPITest(unittest.TestCase):
         self.assertEqual(self.request('GET',base+'/summary')[1]['total'],25)
         self.assertEqual(len(self.request('GET',base+'/examples')[1]['examples']),25)
 
-    def test_run_draft_sweep_is_atomic_and_hides_template(self):
-        _, project = self.request('POST','/api/v1/projects',{'name':'Sweeps','task_type':'text'})
+    def test_sweep_creation_is_no_longer_supported(self):
+        _,project=self.request('POST','/api/v1/projects',{'name':'Removed sweep','task_type':'text'})
         base=f"/api/v1/projects/{project['id']}"
-        for n in range(4): self.request('POST',base+'/examples',{'input':f'input {n}','output':'output'})
-        _, version = self.request('POST',base+'/versions',{'name':'snapshot'})
-        payload={'name':'Comparison','base_model':'HuggingFaceTB/SmolLM2-135M-Instruct','version_id':version['id'],'config':{'steps':10,'seed':42},'sweep_grid':{'steps':[10,20],'seed':[42,123]}}
-        bad={**payload,'sweep_grid':{'steps':[0]}}
-        self.assertEqual(self.request('POST',base+'/runs',bad)[0],400)
+        for n in range(4): self.request('POST',base+'/examples',{'input':str(n),'output':'answer'})
+        _,version=self.request('POST',base+'/versions',{'name':'snapshot'})
+        payload={'name':'grid','base_model':'HuggingFaceTB/SmolLM2-135M-Instruct','version_id':version['id'],'sweep_grid':{'seed':[42,123]}}
+        self.assertEqual(self.request('POST',base+'/runs',payload)[0],400)
+        self.assertEqual(self.request('POST',base+'/sweeps',{})[0],404)
         self.assertEqual(self.request('GET',base+'/runs')[1]['runs'],[])
-        status,group=self.request('POST',base+'/runs',payload)
-        self.assertEqual(status,201);self.assertEqual(len(group['runs']),4)
-        self.assertEqual({(r['config']['steps'],r['config']['seed']) for r in group['runs']},{(10,42),(10,123),(20,42),(20,123)})
-        visible=self.request('GET',base+'/runs')[1]['runs']
-        self.assertEqual(len(visible),4)
-        self.assertTrue(all(r['sweep_id']==group['sweep']['id'] for r in visible))
-
-    def test_capabilities_include_sweep_completion_progress(self):
-        _,project=self.request('POST','/api/v1/projects',{'name':'Sweep status','task_type':'text'})
-        base=f"/api/v1/projects/{project['id']}"
-        for n in range(4): self.request('POST',base+'/examples',{'input':str(n),'output':'answer'})
-        _,version=self.request('POST',base+'/versions',{'name':'snapshot'})
-        status,group=self.request('POST',base+'/runs',{'name':'grid','base_model':'HuggingFaceTB/SmolLM2-135M-Instruct',
-            'version_id':version['id'],'config':{'steps':10},'sweep_grid':{'seed':[42,123]}})
-        self.assertEqual(status,201);first,second=group['runs']
-        with database(Path(self.tmp.name)/'data.sqlite3') as db:
-            db.execute("UPDATE runs SET status='completed' WHERE id=?",(first['id'],))
-            db.execute("UPDATE runs SET status='running' WHERE id=?",(second['id'],))
-        activity=self.request('GET','/api/v1/capabilities')[1]['worker']['activity']
-        self.assertEqual(activity['group']['kind'],'sweep');self.assertEqual(activity['group']['total'],2)
-        self.assertEqual(activity['group']['completed'],1);self.assertEqual(activity['current_step'],0)
-
-    def test_sweep_validation_records_follow_event_order(self):
-        _,project=self.request('POST','/api/v1/projects',{'name':'Loss history','task_type':'text'})
-        base=f"/api/v1/projects/{project['id']}"
-        for n in range(4): self.request('POST',base+'/examples',{'input':str(n),'output':'answer'})
-        _,version=self.request('POST',base+'/versions',{'name':'snapshot'})
-        payload={'name':'grid','base_model':'HuggingFaceTB/SmolLM2-135M-Instruct','version_id':version['id'],
-                 'config':{'steps':10},'sweep_grid':{'seed':[42,123]}}
-        status,group=self.request('POST',base+'/runs',payload)
-        self.assertEqual(status,201); first,second=group['runs']
-        with database(Path(self.tmp.name)/'data.sqlite3') as db:
-            for run,loss in ((second,.7),(first,.5)):
-                db.execute("UPDATE runs SET status='completed' WHERE id=?",(run['id'],))
-                attempt=db.execute("INSERT INTO job_attempts(run_id,lease_hash,state) VALUES (?,'hash','completed')",(run['id'],)).lastrowid
-                db.execute("INSERT INTO job_events(attempt_id,kind,message) VALUES (?,'log',?)",(attempt,json.dumps({'validation_loss':loss})))
-        status,result=self.request('GET',base+f"/sweeps/{group['sweep']['id']}")
-        self.assertEqual(status,200)
-        by_id={r['id']:r for r in result['runs']}
-        self.assertLess(by_id[second['id']]['validation_event_id'],by_id[first['id']]['validation_event_id'])
-        self.assertEqual(by_id[first['id']]['validation_loss'],.5)
-        self.assertTrue(by_id[first['id']]['validation_recorded_at'])
 
     def test_optuna_workflow_creates_and_schedules_trials(self):
         with patch.dict(os.environ, {'LLM_TRON_WORKER_TOKEN':'worker','LLM_TRON_TRAINING_ENABLED':'1'}):
@@ -244,6 +197,40 @@ class ProjectAPITest(unittest.TestCase):
             with database(Path(self.tmp.name)/'data.sqlite3') as db:
                 self.assertIsNotNone(db.execute('SELECT deleted_at FROM runs WHERE id=?',(trial_id,)).fetchone()[0])
                 self.assertEqual(db.execute('SELECT count(*) FROM job_artifacts WHERE attempt_id=?',(job['attempt_id'],)).fetchone()[0],1)
+
+    def test_training_time_estimate_uses_completed_steps(self):
+        _,project=self.request('POST','/api/v1/projects',{'name':'Timing','task_type':'text'})
+        base=f"/api/v1/projects/{project['id']}"
+        with database(Path(self.tmp.name)/'data.sqlite3') as db:
+            jobs.install(db)
+            db.execute("INSERT INTO versions(id,project_id,name,seed,sha256) VALUES (1,?,'v','42','hash')",(project['id'],))
+            rid=db.execute("INSERT INTO runs(project_id,version_id,name,base_model,config,status) VALUES (?,1,'r','example/model',?,'completed')",(project['id'],json.dumps({'steps':100}))).lastrowid
+            aid=db.execute("INSERT INTO job_attempts(run_id,lease_hash,state,created_at,updated_at) VALUES (?,'hash','completed',datetime('now','-100 seconds'),datetime('now'))",(rid,)).lastrowid
+            db.execute("INSERT INTO job_events(attempt_id,kind,message) VALUES (?,'log',?)",(aid,json.dumps({'status':'completed','completed_steps':10})))
+        status,data=self.request('GET',base+'/training-estimate?model=example%2Fmodel')
+        self.assertEqual(status,200);self.assertEqual(data['samples'],1)
+        self.assertAlmostEqual(data['seconds_per_step'],10,places=2)
+        self.assertIsNone(self.request('GET',base+'/training-estimate?model=another%2Fmodel')[1]['seconds_per_step'])
+
+    def test_auto_training_requires_capable_worker(self):
+        with patch.dict(os.environ, {'LLM_TRON_WORKER_TOKEN':'worker','LLM_TRON_TRAINING_ENABLED':'1'}):
+            _,project=self.request('POST','/api/v1/projects',{'name':'Automatic','task_type':'text'})
+            base=f"/api/v1/projects/{project['id']}"
+            for n in range(10): self.request('POST',base+'/examples',{'input':f'input {n}','output':'output'})
+            _,version=self.request('POST',base+'/versions',{'name':'snapshot'})
+            config={'settings_version':2,'budget_mode':'steps','epochs':3,'steps':10,'batch_size':2,
+                    'gradient_accumulation_steps':4,'lora_rank':8,'lora_alpha':16,'lora_dropout':.05,
+                    'learning_rate':.0001,'scheduler':'cosine','warmup_ratio':.05,'weight_decay':.01,
+                    'eval_interval':2,'checkpoint_policy':'best_latest','auto_batch_size':True,
+                    'early_stopping_patience':3,'early_stopping_min_delta':.01}
+            payload={'name':'auto','base_model':'HuggingFaceTB/SmolLM2-135M-Instruct','version_id':version['id'],'config':config}
+            status,run=self.request('POST',base+'/runs',payload);self.assertEqual(status,201)
+            self.assertEqual(json.loads(run['config'])['worker_capability'],'auto_training_v1')
+            self.assertEqual(self.request('POST',base+f"/runs/{run['id']}/queue",{})[0],200)
+            auth='Bearer worker';claim='/api/v1/worker/jobs/claim'
+            self.assertIsNone(self.request('POST',claim,{'capabilities':['advanced_training_v1']},authorization=auth)[1]['job'])
+            job=self.request('POST',claim,{'capabilities':['auto_training_v1']},authorization=auth)[1]['job']
+            self.assertTrue(job['settings']['auto_batch_size']);self.assertEqual(job['settings']['early_stopping_patience'],3)
 
     def test_advanced_run_is_capability_gated_and_prunes_only_its_old_checkpoints(self):
         with patch.dict(os.environ, {'LLM_TRON_WORKER_TOKEN':'worker','LLM_TRON_TRAINING_ENABLED':'1'}):
@@ -328,7 +315,7 @@ class ProjectAPITest(unittest.TestCase):
         pid=project['id']
         self.request('POST',f'/api/v1/projects/{pid}/examples',{'input':'example','output':'answer'})
         with database(Path(self.tmp.name)/'data.sqlite3') as db:
-            from llmtron import tasks
+            from llmtron import tasks, jobs
             tasks.install(db)
             db.execute("INSERT INTO worker_tasks(project_id,kind,payload,state) VALUES (?,'playground','{}','queued')",(pid,))
         self.assertEqual(self.request('DELETE',f'/api/v1/projects/{pid}')[0],400)

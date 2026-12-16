@@ -45,6 +45,21 @@ class OptimizationTest(unittest.TestCase):
         self.assertEqual(group['study']['state'],'cancelled'); self.assertEqual(group['trials'][1]['status'],'cancelled')
         optimization.schedule(db); self.assertEqual(len(optimization.details(db,1,sid)['trials']),2)
 
+    def test_study_time_budget_stops_new_trials_without_cancelling_active(self):
+        db=self.db
+        data={**self.data,'time_limit_seconds':300}
+        sid=optimization.create(db,1,1,'timed',data);optimization.start(db,1,sid)
+        optimization.schedule(db);trial=optimization.details(db,1,sid)['trials'][0]
+        db.execute("UPDATE optimization_studies SET started_at=datetime('now','-10 minutes') WHERE id=?",(sid,))
+        optimization.schedule(db)
+        group=optimization.details(db,1,sid)
+        self.assertEqual(group['study']['state'],'running');self.assertEqual(len(group['trials']),1)
+        db.execute("UPDATE runs SET status='completed' WHERE id=?",(trial['id'],))
+        optimization.schedule(db);group=optimization.details(db,1,sid)
+        self.assertEqual(group['study']['state'],'completed');self.assertEqual(group['study']['completion_reason'],'time_budget')
+        self.assertEqual(len(group['trials']),1)
+        with self.assertRaises(ValueError): optimization.create(db,1,1,'short',{**data,'time_limit_seconds':1})
+
     def test_prunes_only_after_comparable_completed_trials(self):
         db=self.db
         config=json.loads(db.execute('SELECT config FROM runs WHERE id=1').fetchone()[0]);config['steps']=200
