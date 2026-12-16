@@ -168,6 +168,27 @@ class ProjectAPITest(unittest.TestCase):
         self.assertEqual(len(visible),4)
         self.assertTrue(all(r['sweep_id']==group['sweep']['id'] for r in visible))
 
+    def test_sweep_validation_records_follow_event_order(self):
+        _,project=self.request('POST','/api/v1/projects',{'name':'Loss history','task_type':'text'})
+        base=f"/api/v1/projects/{project['id']}"
+        for n in range(4): self.request('POST',base+'/examples',{'input':str(n),'output':'answer'})
+        _,version=self.request('POST',base+'/versions',{'name':'snapshot'})
+        payload={'name':'grid','base_model':'HuggingFaceTB/SmolLM2-135M-Instruct','version_id':version['id'],
+                 'config':{'steps':10},'sweep_grid':{'seed':[42,123]}}
+        status,group=self.request('POST',base+'/runs',payload)
+        self.assertEqual(status,201); first,second=group['runs']
+        with database(Path(self.tmp.name)/'data.sqlite3') as db:
+            for run,loss in ((second,.7),(first,.5)):
+                db.execute("UPDATE runs SET status='completed' WHERE id=?",(run['id'],))
+                attempt=db.execute("INSERT INTO job_attempts(run_id,lease_hash,state) VALUES (?,'hash','completed')",(run['id'],)).lastrowid
+                db.execute("INSERT INTO job_events(attempt_id,kind,message) VALUES (?,'log',?)",(attempt,json.dumps({'validation_loss':loss})))
+        status,result=self.request('GET',base+f"/sweeps/{group['sweep']['id']}")
+        self.assertEqual(status,200)
+        by_id={r['id']:r for r in result['runs']}
+        self.assertLess(by_id[second['id']]['validation_event_id'],by_id[first['id']]['validation_event_id'])
+        self.assertEqual(by_id[first['id']]['validation_loss'],.5)
+        self.assertTrue(by_id[first['id']]['validation_recorded_at'])
+
     def test_optuna_workflow_creates_and_schedules_trials(self):
         with patch.dict(os.environ, {'LLM_TRON_WORKER_TOKEN':'worker','LLM_TRON_TRAINING_ENABLED':'1'}):
             _,project=self.request('POST','/api/v1/projects',{'name':'Optimize','task_type':'text'})

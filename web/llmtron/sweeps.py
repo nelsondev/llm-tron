@@ -68,15 +68,19 @@ def details(db, project_id, sweep_id):
         run = dict(row)
         run['config'] = json.loads(run['config'])
         run['validation_loss'] = None
+        run['validation_event_id'] = None
+        run['validation_recorded_at'] = None
         run['failure_reason'] = None
         attempt = db.execute('SELECT * FROM job_attempts WHERE run_id=? ORDER BY id DESC LIMIT 1', (run['id'],)).fetchone()
         if attempt:
             run['failure_reason'] = attempt['error'] or None
-            for event in db.execute("SELECT message FROM job_events WHERE attempt_id=? AND kind='log' AND instr(message, '\"validation_loss\"') > 0 ORDER BY id DESC", (attempt['id'],)):
+            for event in db.execute("SELECT id,created_at,message FROM job_events WHERE attempt_id=? AND kind='log' AND instr(message, '\"validation_loss\"') > 0 ORDER BY id DESC", (attempt['id'],)):
                 try:
                     value = json.loads(event['message'])
-                    if isinstance(value, dict) and isinstance(value.get('validation_loss'), (int, float)):
+                    if isinstance(value, dict) and type(value.get('validation_loss')) in (int, float) and math.isfinite(value['validation_loss']):
                         run['validation_loss'] = value['validation_loss']
+                        run['validation_event_id'] = event['id']
+                        run['validation_recorded_at'] = event['created_at']
                         break
                 except (ValueError, TypeError):
                     pass
