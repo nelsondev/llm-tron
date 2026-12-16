@@ -631,7 +631,8 @@ def handler_for(db_path):
                         source_row = db.execute('SELECT source_record FROM example_sources WHERE example_id=?', (item_id,)).fetchone()
                         if source_row:
                             original = json.loads(source_row['source_record'])
-                            values = (values[0], values[1], original.get('derived_label_origin', 'model-assisted'), values[3], original['group_id'])
+                            if 'group_id' in original:
+                                values = (values[0], values[1], original.get('derived_label_origin', 'model-assisted'), values[3], original['group_id'])
                         condition = ' AND input=? AND output=? AND label_origin=? AND review_state=? AND group_key=?' if expected is not None else ''
                         params = (*values, item_id, pid, *(tuple(expected[k] for k in ('input','output','label_origin','review_state','group_key')) if expected is not None else ()))
                         cur = db.execute('UPDATE examples SET input=?,output=?,label_origin=?,review_state=?,group_key=? WHERE id=? AND project_id=?' + condition, params)

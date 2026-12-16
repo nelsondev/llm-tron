@@ -108,6 +108,13 @@ def import_examples(db, project_id, data):
             if not isinstance(item, dict):
                 raise ValueError('Each example must be an object')
             item = dict(item)
+            if 'messages' in item and not any(key in item for key in ('input', 'output', 'prompt', 'completion')):
+                messages = item['messages']
+                if (not isinstance(messages, list) or len(messages) != 2
+                    or not all(isinstance(message, dict) for message in messages)
+                    or [message.get('role') for message in messages] != ['user', 'assistant']):
+                    raise ValueError('Messages must contain exactly one user turn followed by one assistant turn')
+                item['input'], item['output'] = messages[0].get('content'), messages[1].get('content')
             if 'input' not in item and 'prompt' in item:
                 item['input'] = item['prompt']
             if 'output' not in item and 'completion' in item:
@@ -128,7 +135,9 @@ def import_examples(db, project_id, data):
     for row, split, item in records:
         example = db.execute('INSERT INTO examples (project_id,import_id,input,output,label_origin,review_state,group_key) VALUES (?,?,?,?,?,?,?)', (project_id, cur.lastrowid, *row))
         if split:
-            db.execute('INSERT INTO example_sources(example_id,source_id,original_split,source_record) VALUES (?,?,?,?)', (example.lastrowid, str(item.get('id') or example.lastrowid), split, canonical(item)))
+            provenance = item.get('provenance')
+            source_id = item.get('id') or (provenance.get('id') if isinstance(provenance, dict) else None) or example.lastrowid
+            db.execute('INSERT INTO example_sources(example_id,source_id,original_split,source_record) VALUES (?,?,?,?)', (example.lastrowid, str(source_id), split, canonical(item)))
     return {'import_id': cur.lastrowid, 'count': len(records), 'sha256': digest(content)}
 
 

@@ -372,6 +372,28 @@ class ProjectAPITest(unittest.TestCase):
         _, after = self.request('GET', base + '/versions/' + str(version['id']))
         self.assertEqual(after, detail)
 
+    def test_import_chat_examples_keeps_split_and_source_and_allows_edits(self):
+        _, project = self.request('POST', '/api/v1/projects', {'name':'Chat import', 'task_type':'text'})
+        base = f"/api/v1/projects/{project['id']}"
+        rows = [
+            {'messages':[{'role':'user','content':'prompt one'},{'role':'assistant','content':'answer one'}], 'split':'train', 'provenance':{'id':'recipe-1','license':'example'}},
+            {'messages':[{'role':'user','content':'prompt two'},{'role':'assistant','content':'answer two'}], 'split':'valid', 'provenance':{'id':'recipe-2'}},
+        ]
+        status, result = self.request('POST', base+'/imports', {'content':'\n'.join(json.dumps(row) for row in rows)})
+        self.assertEqual((status,result['count']), (201,2))
+        examples = self.request('GET', base+'/examples')[1]['examples']
+        self.assertEqual(examples[0]['input'], 'prompt one')
+        self.assertEqual(examples[0]['output'], 'answer one')
+        self.assertEqual(examples[0]['source']['provenance']['license'], 'example')
+        self.assertEqual(examples[0]['source']['split'], 'train')
+        example = examples[0].copy(); example['output'] = 'updated'
+        self.assertEqual(self.request('PUT',base+'/examples/'+str(example['id']),example)[0],200)
+        bad = {'messages':[{'role':'system','content':'instructions'}, *rows[0]['messages']]}
+        status, result = self.request('POST',base+'/imports', {'content':json.dumps(bad)})
+        self.assertEqual(status,400)
+        self.assertIn('exactly one user turn',result['error'])
+        self.assertEqual(len(self.request('GET',base+'/examples')[1]['examples']),2)
+
     def test_project_route_serves_spa_on_refresh(self):
         static = Path(self.tmp.name) / 'static'
         static.mkdir()
