@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { formatWorkerEvent, workerOutput } from '../src/worker-output.js'
+import { formatWorkerEvent, workerOutput, compactWorkerEvent, compactWorkerOutput } from '../src/worker-output.js'
 assert.equal(formatWorkerEvent('{"step":2,"loss":0.5}'),'step 2 · loss 0.5')
 assert.equal(formatWorkerEvent('worker output'),'worker output')
 assert.equal(formatWorkerEvent('{"step":1,"loss":0.5,"gpu_peak_bytes":1048576,"gpu_reserved_peak_bytes":2097152,"gpu_device_used_bytes":3145728}'),'step 1 · loss 0.5 · peak tensors 1 MiB · peak reserved 2 MiB · runtime used 3 MiB')
@@ -10,3 +10,11 @@ assert.deepEqual(workerOutput({state:'online',activity:{type:'task',progress:'{}
 assert.deepEqual(workerOutput({state:'online',activity:{type:'task',progress:'{"completed":2}'}}),['{"completed":2}'])
 assert.equal(workerOutput({state:'online',activity:{type:'training',events:Array.from({length:120},(_,i)=>String(i))}}).length,100)
 console.log('Worker output uses reported events and ignores stale offline activity')
+
+assert.equal(compactWorkerEvent('{"step":23,"loss":0.54321,"gpu_peak_bytes":1048576}'),'step 23 · loss 0.5432')
+assert.equal(compactWorkerEvent('{"event":"checkpoint","step":60,"validation_loss":0.5,"best_step":60}'),'step 60 · val 0.5000')
+assert.equal(compactWorkerEvent('{"event":"validation_progress","completed":2,"total":4}'),'validating · 2/4')
+assert.equal(compactWorkerEvent('unimportant diagnostic'),null)
+assert.equal(compactWorkerEvent('RuntimeError: out of memory'),'RuntimeError: out of memory')
+assert.deepEqual(compactWorkerOutput({state:'online',activity:{type:'training',events:['noise','{"step":1,"loss":0.5}']}}),['step 1 · loss 0.5000'])
+assert.deepEqual(compactWorkerOutput({state:'offline',activity:{type:'training',events:['{"step":1,"loss":0.5}']}}),[])
