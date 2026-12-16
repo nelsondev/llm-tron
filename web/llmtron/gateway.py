@@ -155,7 +155,7 @@ def create_gateway(data_dir, core_address):
         return jsonify(authenticated=current_user.is_authenticated,
             user=user_data(current_user) if current_user.is_authenticated else None,
             setup_required=db.session.query(User.id).first() is None,
-            registration_policy=policy(), csrf_token=generate_csrf())
+            registration_policy=policy(), worker_url=os.environ.get('LLM_TRON_WORKER_URL', ''), csrf_token=generate_csrf())
 
     @app.get('/healthz')
     def health():

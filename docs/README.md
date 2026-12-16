@@ -19,7 +19,7 @@ docker run -d \
 
 Visit **http://127.0.0.1:8765** and create the administrator account. The first visitor can perform setup, so complete it before making the app accessible to others.
 
-For a worker on another machine, change the port binding to a LAN-accessible address, such as `-p 192.168.1.10:8765:8765` (replace the address with your app host’s LAN IP), and enter that address in the pairing dialog. HTTP traffic, including passwords and worker credentials, is unencrypted; use it only on a trusted network. For HTTPS, put the app behind a reverse proxy and set `LLM_TRON_SECURE_COOKIES=1`. Secure cookies are disabled by default so local HTTP works.
+For a worker on another machine, change the port binding to a LAN-accessible address, such as `-p 192.168.1.10:8765:8765` (replace the address with your app host’s LAN IP), and enter that address in the pairing dialog. HTTP traffic, including passwords and worker credentials, is unencrypted; use it only on a trusted network. For HTTPS, put the app behind a reverse proxy and set `LLM_TRON_SECURE_COOKIES=1`. Secure cookies are disabled by default so local HTTP works. If workers need a different app address from the one used in the browser, set `LLM_TRON_WORKER_URL` on the app to prefill that address in the pairing wizard.
 
 ## Worker
 
