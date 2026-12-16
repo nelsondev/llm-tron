@@ -11,6 +11,7 @@ from pathlib import Path
 from urllib.parse import urlparse, parse_qs
 from urllib.error import URLError
 
+from .training_options import advanced_options
 from .store import database, require_project, project_data, example_data, import_examples, create_version, canonical
 from . import jobs, tasks, sweeps, worker_auth
 from .model_search import search_models
@@ -299,7 +300,7 @@ def handler_for(db_path):
                         result = jobs.claim_next(db, capabilities)
                         db.commit()
                         return self.send_json(200, {'job': result})
-                    match_job = re.fullmatch(r'/api/v1/worker/jobs/(\d+)/(update|status|event|artifact)', path)
+                    match_job = re.fullmatch(r'/api/v1/worker/jobs/(\d+)/(update|status|event|artifact|prune)', path)
                     if match_job and method == 'POST':
                         attempt_id, action = int(match_job.group(1)), match_job.group(2)
                         data = self.read_json(MAX_ARTIFACT_BODY if action == 'artifact' else MAX_BODY)
@@ -307,6 +308,34 @@ def handler_for(db_path):
                             state = jobs.attempt_status(db, attempt_id, data.get('lease'))
                             db.commit()
                             return self.send_json(200, {'state': state})
+                        if action == 'prune':
+                            state = jobs.attempt_status(db, attempt_id, data.get('lease'))
+                            if state not in ('running', 'cancelling'):
+                                raise ValueError('Job is not active')
+                            run = db.execute('SELECT r.config FROM runs r JOIN job_attempts a ON a.run_id=r.id WHERE a.id=?', (attempt_id,)).fetchone()
+                            config = json.loads(run['config']) if run else {}
+                            if config.get('settings_version') != 2 or config.get('checkpoint_policy') != 'best_latest':
+                                raise ValueError('Checkpoint pruning is not enabled for this run')
+                            keep = data.get('keep')
+                            if not isinstance(keep, list) or not 1 <= len(keep) <= 2 or len(set(keep)) != len(keep) or any(not isinstance(k,str) or not re.fullmatch(r'checkpoint-[1-9][0-9]*', k) for k in keep):
+                                raise ValueError('Invalid checkpoint retention request')
+                            for folder in keep:
+                                for filename in ('adapter_config.json', 'adapter_model.safetensors'):
+                                    retained_name = f'{folder}/{filename}'
+                                    retained = db.execute('SELECT sha256 FROM job_artifacts WHERE attempt_id=? AND name=?', (attempt_id, retained_name)).fetchone()
+                                    retained_path = Path(db_path).parent / 'artifacts' / str(attempt_id) / retained_name
+                                    if not retained or not retained_path.is_file() or hashlib.sha256(retained_path.read_bytes()).hexdigest() != retained['sha256']:
+                                        raise ValueError('Retained checkpoints must be uploaded and verified before pruning')
+                            rows = db.execute("SELECT name FROM job_artifacts WHERE attempt_id=? AND name LIKE 'checkpoint-%'", (attempt_id,)).fetchall()
+                            remove = [row['name'] for row in rows if re.fullmatch(r'checkpoint-[1-9][0-9]*/(?:adapter_config\.json|adapter_model\.safetensors)', row['name']) and row['name'].split('/',1)[0] not in keep]
+                            db.executemany('DELETE FROM job_artifacts WHERE attempt_id=? AND name=?', [(attempt_id,name) for name in remove])
+                            db.commit()
+                            for name in remove:
+                                try:
+                                    (Path(db_path).parent / 'artifacts' / str(attempt_id) / name).unlink(missing_ok=True)
+                                except OSError:
+                                    pass  # A retained orphan is safer than a broken database record.
+                            return self.send_json(200, {'ok':True})
                         if action == 'artifact':
                             state = jobs.attempt_status(db, attempt_id, data.get('lease'))
                             if state not in ('running', 'cancelling'):
@@ -736,18 +765,23 @@ def handler_for(db_path):
                         rate = config.get('learning_rate', 0.0001)
                         sequence = config.get('max_seq_length', 512)
                         seed = config.get('seed', 42)
-                        if type(steps) is not int or not 1 <= steps <= 10000 or type(rank) is not int or rank not in (2, 4, 8) or type(sequence) is not int or sequence not in (512, 1024, 2048, 3072) or type(seed) is not int or not 0 <= seed <= 2**31-1:
+                        if type(steps) is not int or not 1 <= steps <= 10000 or type(rank) is not int or not (1 <= rank <= 64 if config.get('settings_version') == 2 else rank in (2, 4, 8)) or type(sequence) is not int or sequence not in (512, 1024, 2048, 3072) or type(seed) is not int or not 0 <= seed <= 2**31-1:
                             raise ValueError('Invalid training steps, LoRA rank, sequence length or seed')
                         if type(rate) not in (int, float) or not 0.000001 <= rate <= 0.001:
                             raise ValueError('Learning rate must be between 0.000001 and 0.001')
                         prompt = selected_prompt['content'] if selected_prompt else (context['system_prompt'] if context else '')
                         config = {'steps':steps, 'lora_rank':rank, 'lora_alpha':2*rank, 'learning_rate':rate, 'max_seq_length':sequence, 'seed':seed, 'model_revision':'12fd25f77366fa6b3b4b768ec3050bf629380bac', 'system_prompt':prompt, 'prompt_id':prompt_id, 'prompt_name':selected_prompt['name'] if selected_prompt else 'Project default', 'prompt_sha256':hashlib.sha256(prompt.encode()).hexdigest(), 'dataset_sha256':version['sha256']}
+                        train_count = db.execute("SELECT count(*) FROM version_examples WHERE version_id=? AND split='train'", (vid,)).fetchone()[0]
+                        advanced = advanced_options(data.get('config', {}), train_count)
+                        if advanced:
+                            config.update(advanced)
+                            config['worker_capability'] = 'advanced_training_v1'
                         if source:
                             original = json.loads(source['config'])
                             for key in ('batch_size','gradient_checkpointing','lora_dropout','precision','max_new_tokens','trainer','worker','prompt_format'):
                                 if key in original and key not in config:
                                     config[key] = original[key]
-                            if 'lora_alpha' in original:
+                            if 'lora_alpha' in original and not advanced:
                                 config['lora_alpha'] = 2 * config['lora_rank']
                             if 'dataset_sha256' in original:
                                 config['dataset_sha256'] = version['sha256']
@@ -762,7 +796,7 @@ def handler_for(db_path):
                             if original.get('prompt_format'): config['prompt_format'] = original['prompt_format']
                         if selected_model:
                             config['model_revision'] = selected_model['revision']
-                            config['worker_capability'] = 'dynamic_model_v1'
+                            config['worker_capability'] = 'advanced_training_v1' if advanced else 'dynamic_model_v1'
                         limit_row = db.execute("SELECT value FROM app_settings WHERE key='max_sequence_length'").fetchone()
                         if limit_row and config.get('max_seq_length',512) > int(limit_row['value']):
                             raise ValueError('Sequence length exceeds the workspace GPU limit in settings')
@@ -770,6 +804,8 @@ def handler_for(db_path):
                         if sweep_grid is not None:
                             if not isinstance(sweep_grid, dict) or not sweep_grid:
                                 raise ValueError('Select at least one parameter to sweep')
+                            if advanced and advanced['budget_mode'] == 'epochs' and 'steps' in sweep_grid:
+                                raise ValueError('Choose step-based training to vary steps in a sweep')
                             if limit_row and any(v > int(limit_row['value']) for v in sweep_grid.get('max_seq_length', []) if type(v) is int):
                                 raise ValueError('Sweep sequence length exceeds the workspace GPU limit in settings')
                             sweeps.install(db); jobs.install(db)

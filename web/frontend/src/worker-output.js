@@ -2,9 +2,10 @@ export function formatWorkerEvent(message) {
   try {
     const e=JSON.parse(message)
     if(!e || typeof e!=='object') return String(message)
+    if(e.event==='checkpoint') return `checkpoint ${e.step} · validation loss ${e.validation_loss} · best step ${e.best_step}`
     if(e.step != null) {
       const loss=Number.isFinite(e.loss)?` · loss ${e.loss}`:''
-      const memory=Number.isFinite(e.gpu_peak_bytes)?` · ${e.gpu_memory_metric==='current'?'current':'peak'} GPU ${(e.gpu_peak_bytes/1048576).toFixed(0)} MiB`:''
+      const memory=Number.isFinite(e.gpu_peak_bytes)?` · peak tensors ${(e.gpu_peak_bytes/1048576).toFixed(0)} MiB${Number.isFinite(e.gpu_reserved_peak_bytes)?` · peak reserved ${(e.gpu_reserved_peak_bytes/1048576).toFixed(0)} MiB`:''}${Number.isFinite(e.gpu_device_used_bytes)?` · runtime used ${(e.gpu_device_used_bytes/1048576).toFixed(0)} MiB`:''}`:''
       return `step ${e.step}${loss}${memory}`
     }
     if(e.event==='token_preflight') return `token check: ${e.count} examples · max ${e.max} / ${e.limit} · over limit ${e.over_limit}`

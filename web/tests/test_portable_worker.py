@@ -25,6 +25,19 @@ class PortableTests(unittest.TestCase):
             backend,cards=module.gpu_cards()
             self.assertEqual((backend,cards[0]['memory_total_mib'],cards[0]['memory_used_mib']),('rocm',8,4))
 
+    def test_cuda_driver_memory_is_reported_separately_from_runtime_memory(self):
+        cuda=types.SimpleNamespace(is_available=lambda:True,device_count=lambda:1,mem_get_info=lambda i:(7*1048576,8*1048576),get_device_name=lambda i:'GPU')
+        torch=types.SimpleNamespace(cuda=cuda,version=types.SimpleNamespace(hip=None,cuda='12.4'))
+        with patch.dict(sys.modules, {'torch':torch}):
+            spec=importlib.util.spec_from_file_location('cuda_device_test',Path(__file__).resolve().parents[2]/'worker/nvidia/device.py')
+            module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+            with patch.object(module,'prepare_cuda_linker'),patch.object(module.subprocess,'run',return_value=types.SimpleNamespace(stdout='GPU, 8192, 7800\n')):
+                backend,cards=module.gpu_cards()
+            self.assertEqual(backend,'cuda')
+            self.assertEqual(cards[0]['memory_used_mib'],1)
+            self.assertEqual(cards[0]['memory_system_used_mib'],7800)
+            self.assertEqual(cards[0]['memory_system_total_mib'],8192)
+
     def test_intel_backend_and_selection(self):
         cuda=types.SimpleNamespace(is_available=lambda: False)
         xpu=types.SimpleNamespace(is_available=lambda: True,device_count=lambda:1,mem_get_info=lambda i:(6*1048576,8*1048576),get_device_name=lambda i:'Intel GPU',max_memory_allocated=lambda:42)

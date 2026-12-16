@@ -168,6 +168,49 @@ class ProjectAPITest(unittest.TestCase):
         self.assertEqual(len(visible),4)
         self.assertTrue(all(r['sweep_id']==group['sweep']['id'] for r in visible))
 
+    def test_advanced_run_is_capability_gated_and_prunes_only_its_old_checkpoints(self):
+        with patch.dict(os.environ, {'LLM_TRON_WORKER_TOKEN':'worker','LLM_TRON_TRAINING_ENABLED':'1'}):
+            _,project=self.request('POST','/api/v1/projects',{'name':'Advanced','task_type':'text'})
+            base=f"/api/v1/projects/{project['id']}"
+            for n in range(10): self.request('POST',base+'/examples',{'input':f'input {n}','output':'output'})
+            _,version=self.request('POST',base+'/versions',{'name':'snapshot'})
+            _,listed=self.request('GET',base+'/versions')
+            train_count=next(v['train_count'] for v in listed['versions'] if v['id']==version['id'])
+            config={'settings_version':2,'budget_mode':'epochs','epochs':3,'steps':10,'batch_size':2,
+                    'gradient_accumulation_steps':4,'lora_rank':8,'lora_alpha':16,'lora_dropout':.05,
+                    'learning_rate':.0001,'scheduler':'cosine','warmup_ratio':.05,'weight_decay':.01,
+                    'eval_interval':2,'checkpoint_policy':'best_latest'}
+            payload={'name':'advanced','base_model':'HuggingFaceTB/SmolLM2-135M-Instruct','version_id':version['id'],'config':config}
+            status,run=self.request('POST',base+'/runs',payload)
+            self.assertEqual(status,201)
+            saved=json.loads(run['config'])
+            self.assertEqual(saved['steps'],3*((train_count+7)//8))
+            self.assertEqual(saved['worker_capability'],'advanced_training_v1')
+            self.assertEqual(self.request('POST',base+f"/runs/{run['id']}/queue",{})[0],200)
+            auth='Bearer worker'; claim='/api/v1/worker/jobs/claim'
+            self.assertIsNone(self.request('POST',claim,{'capabilities':['dynamic_model_v1']},authorization=auth)[1]['job'])
+            job=self.request('POST',claim,{'capabilities':['dynamic_model_v1','advanced_training_v1']},authorization=auth)[1]['job']
+            self.assertEqual(job['settings']['batch_size'],2)
+            worker=f"/api/v1/worker/jobs/{job['attempt_id']}"; lease=job['lease']
+            self.assertEqual(self.request('POST',worker+'/update',{'lease':lease,'state':'running'},authorization=auth)[0],200)
+            for step in (2,4,6):
+                for filename in ('adapter_config.json','adapter_model.safetensors'):
+                    artifact={'lease':lease,'name':f'checkpoint-{step}/{filename}','content':base64.b64encode(f'{step}-{filename}'.encode()).decode()}
+                    self.assertEqual(self.request('POST',worker+'/artifact',artifact,authorization=auth)[0],200)
+            self.assertEqual(self.request('POST',worker+'/prune',{'lease':lease,'keep':['checkpoint-2','checkpoint-9']},authorization=auth)[0],400)
+            retained=Path(self.tmp.name)/'artifacts'/str(job['attempt_id'])/'checkpoint-2'/'adapter_config.json'
+            original=retained.read_bytes(); retained.write_bytes(b'corrupted')
+            self.assertEqual(self.request('POST',worker+'/prune',{'lease':lease,'keep':['checkpoint-2','checkpoint-6']},authorization=auth)[0],400)
+            retained.write_bytes(original)
+            status,_=self.request('POST',worker+'/prune',{'lease':lease,'keep':['checkpoint-2','checkpoint-6']},authorization=auth)
+            self.assertEqual(status,200)
+            with database(Path(self.tmp.name)/'data.sqlite3') as db:
+                names=[r['name'] for r in db.execute('SELECT name FROM job_artifacts WHERE attempt_id=?',(job['attempt_id'],))]
+                self.assertEqual(len(names),4)
+                self.assertTrue(all(n.startswith(('checkpoint-2/','checkpoint-6/')) for n in names))
+            self.assertFalse((Path(self.tmp.name)/'artifacts'/str(job['attempt_id'])/'checkpoint-4'/'adapter_config.json').exists())
+            self.assertEqual(self.request('POST',worker+'/prune',{'lease':lease,'keep':['checkpoint-2','checkpoint-6']},authorization=auth)[0],200)
+
     def test_inline_edit_conflict_and_snapshot_immutability(self):
         _, project=self.request('POST','/api/v1/projects',{'name':'Edits','task_type':'text'})
         base=f"/api/v1/projects/{project['id']}"

@@ -8,6 +8,6 @@ USER root
 RUN getent group 1000 >/dev/null || groupadd -g 1000 llmtron
 RUN getent passwd 1000 >/dev/null || useradd -u 1000 -g 1000 -d /work -M -s /usr/sbin/nologin llmtron
 RUN mkdir -p /work && chown 1000:1000 /work
-COPY train.py runner.py inference.py device.py diagnose.py pairing.py /worker/
+COPY train.py training_plan.py runner.py inference.py device.py diagnose.py pairing.py /worker/
 USER 1000:1000
 ENTRYPOINT ["python", "/worker/runner.py"]

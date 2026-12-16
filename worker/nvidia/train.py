@@ -7,6 +7,7 @@ import json
 import importlib.metadata
 import os
 import random
+import shutil
 import re
 import sys
 from pathlib import Path
@@ -59,7 +60,7 @@ def encode_examples(tokenizer, rows, system_prompt, max_tokens):
 
 def train(job_path, output_dir):
     import torch
-    from device import device_name, peak_memory, model_dtype
+    from device import device_name, peak_memory, model_dtype, memory_metrics
     from peft import LoraConfig, get_peft_model
     from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, set_seed
 
@@ -67,7 +68,7 @@ def train(job_path, output_dir):
     rows = validate_job(job)
     settings = job.get('settings', {})
     steps, rank, rate, seed = settings.get('steps', 10), settings.get('lora_rank', 8), settings.get('learning_rate', 0.0001), settings.get('seed', 42)
-    if type(steps) is not int or not 1 <= steps <= 10000 or type(rank) is not int or rank not in (2, 4, 8) or type(seed) is not int or not 0 <= seed <= 2**31-1 or type(rate) not in (int, float) or not 0.000001 <= rate <= 0.001:
+    if type(steps) is not int or not 1 <= steps <= 10000 or type(rank) is not int or not (1 <= rank <= 64 if settings.get('settings_version') == 2 else rank in (2, 4, 8)) or type(seed) is not int or not 0 <= seed <= 2**31-1 or type(rate) not in (int, float) or not 0.000001 <= rate <= 0.001:
         raise ValueError('Invalid training settings')
     system_prompt = job.get('system_prompt', '')
     max_tokens = job.get('max_seq_length', MAX_TOKENS)
@@ -93,40 +94,135 @@ def train(job_path, output_dir):
     if isinstance(context_limit, int) and max_tokens > context_limit:
         raise ValueError(f'Sequence limit {max_tokens} exceeds model context {context_limit}')
     model.config.use_cache = False
+    version = settings.get('settings_version')
+    if version is not None and (type(version) is not int or version not in (1, 2)):
+        raise ValueError('Unsupported training settings version')
+    advanced = version == 2
+    if advanced:
+        from training_plan import validate
+        validate(settings, len(encoded['train']))
     target_modules = ['q_proj', 'v_proj'] if getattr(config, 'model_type', '') == 'gemma3_text' else None
-    model = get_peft_model(model, LoraConfig(r=rank, lora_alpha=2*rank, lora_dropout=0.05, task_type='CAUSAL_LM', target_modules=target_modules))
+    alpha = settings['lora_alpha'] if advanced else 2*rank
+    dropout = settings['lora_dropout'] if advanced else 0.05
+    model = get_peft_model(model, LoraConfig(r=rank, lora_alpha=alpha, lora_dropout=dropout, task_type='CAUSAL_LM', target_modules=target_modules))
     model.gradient_checkpointing_enable()
     model.enable_input_require_grads()
     model.to(device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=rate)
-    random.seed(seed)
-    model.train()
-    for step in range(1, steps + 1):
-        tokens, labels = random.choice(encoded['train'])
-        input_ids = torch.tensor([tokens], device=device)
-        target = torch.tensor([labels], device=device)
-        optimizer.zero_grad(set_to_none=True)
-        loss = model(input_ids=input_ids, labels=target).loss
-        if not torch.isfinite(loss):
-            raise RuntimeError('Training loss is non-finite')
-        loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-        optimizer.step()
-        print(json.dumps({'step': step, 'loss': round(loss.item(), 5), 'gpu_peak_bytes': peak_memory(), 'gpu_memory_metric': 'peak'}), flush=True)
-        if step % max(1, steps // 2) == 0 or step == steps:
-            model.save_pretrained(output / f'checkpoint-{step}', safe_serialization=True)
+    if advanced:
+        train_advanced(torch, model, tokenizer, encoded, settings, device, output, job, lengths)
+    else:
+        optimizer = torch.optim.AdamW(model.parameters(), lr=rate)
+        random.seed(seed)
+        model.train()
+        for step in range(1, steps + 1):
+            tokens, labels = random.choice(encoded['train'])
+            input_ids = torch.tensor([tokens], device=device)
+            target = torch.tensor([labels], device=device)
+            optimizer.zero_grad(set_to_none=True)
+            loss = model(input_ids=input_ids, labels=target).loss
+            if not torch.isfinite(loss):
+                raise RuntimeError('Training loss is non-finite')
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            optimizer.step()
+            print(json.dumps({'step': step, 'loss': round(loss.item(), 5), **memory_metrics(device)}), flush=True)
+            if step % max(1, steps // 2) == 0 or step == steps:
+                model.save_pretrained(output / f'checkpoint-{step}', safe_serialization=True)
+        validation_loss = evaluate(torch, model, encoded['valid'], device)
+        model.save_pretrained(output / 'adapter', safe_serialization=True)
+        write_manifest(output, job, settings, validation_loss)
+        print(json.dumps({'status': 'completed', 'validation_loss': validation_loss}), flush=True)
+
+
+def evaluate(torch, model, examples, device):
     model.eval()
     losses = []
     with torch.no_grad():
-        for index, (tokens, labels) in enumerate(encoded['valid'], 1):
-            losses.append(model(input_ids=torch.tensor([tokens], device=device), labels=torch.tensor([labels], device=device)).loss.item())
-            if index % 10 == 0 or index == len(encoded['valid']):
-                print(json.dumps({'event':'validation_progress','completed':index,'total':len(encoded['valid'])}), flush=True)
-    model.save_pretrained(output / 'adapter', safe_serialization=True)
-    manifest_tmp = output / 'manifest.json.tmp'
-    manifest_tmp.write_text(json.dumps({'model': model_id, 'model_revision': revision, 'tokenizer_revision': revision, 'max_seq_length': max_tokens, 'system_prompt_sha256': __import__('hashlib').sha256(system_prompt.encode()).hexdigest(), 'steps': steps, 'lora_rank':rank, 'learning_rate':rate, 'validation_loss': sum(losses) / len(losses), 'seed': seed, 'torch': torch.__version__, 'transformers': importlib.metadata.version('transformers'), 'peft': importlib.metadata.version('peft')}, indent=2))
-    os.replace(manifest_tmp, output / 'manifest.json')
-    print(json.dumps({'status': 'completed', 'validation_loss': sum(losses) / len(losses)}), flush=True)
+        for index, (tokens, labels) in enumerate(examples, 1):
+            loss = model(input_ids=torch.tensor([tokens], device=device), labels=torch.tensor([labels], device=device)).loss
+            if not torch.isfinite(loss):
+                raise RuntimeError('Validation loss is non-finite')
+            losses.append(loss.item())
+            if index % 10 == 0 or index == len(examples):
+                print(json.dumps({'event':'validation_progress','completed':index,'total':len(examples)}), flush=True)
+    return sum(losses) / len(losses)
+
+
+def write_manifest(output, job, settings, validation_loss, **extra):
+    manifest = {'model':job['model'], 'model_revision':job['revision'], 'tokenizer_revision':job['revision'],
+                'max_seq_length':job.get('max_seq_length', MAX_TOKENS),
+                'system_prompt_sha256':__import__('hashlib').sha256(job.get('system_prompt', '').encode()).hexdigest(),
+                'steps':settings.get('steps',10), 'lora_rank':settings.get('lora_rank',8),
+                'learning_rate':settings.get('learning_rate',0.0001), 'validation_loss':validation_loss,
+                'seed':settings.get('seed',42), 'torch':__import__('torch').__version__,
+                'transformers':importlib.metadata.version('transformers'), 'peft':importlib.metadata.version('peft')}
+    if settings.get('settings_version') == 2:
+        manifest['training_settings'] = dict(settings)
+    manifest.update(extra)
+    tmp=output/'manifest.json.tmp'
+    tmp.write_text(json.dumps(manifest, indent=2))
+    os.replace(tmp,output/'manifest.json')
+
+
+def train_advanced(torch, model, tokenizer, encoded, settings, device, output, job, lengths):
+    from training_plan import batches, lr_multiplier
+    from device import memory_metrics
+    steps = settings['steps']
+    optimizer = torch.optim.AdamW(model.parameters(), lr=settings['learning_rate'], weight_decay=settings['weight_decay'])
+    warmup = round(steps * settings['warmup_ratio'])
+    scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda n: lr_multiplier(n, steps, warmup, settings['scheduler']))
+    pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else tokenizer.eos_token_id
+    if pad_id is None:
+        raise ValueError('The tokenizer needs a pad or EOS token for batching')
+    best_loss = float('inf'); best_step = None; latest_loss = None; latest_step = None
+    model.train()
+    for step, microbatches in enumerate(batches(encoded['train'], settings, settings['seed']), 1):
+        optimizer.zero_grad(set_to_none=True)
+        total_targets = sum(sum(token != -100 for token in labels) for batch in microbatches for _,labels in batch)
+        if not total_targets:
+            raise ValueError('Training batch has no assistant target tokens')
+        step_loss = 0.0
+        for batch in microbatches:
+            width=max(len(tokens) for tokens,_ in batch)
+            ids=torch.full((len(batch),width),pad_id,dtype=torch.long,device=device)
+            targets=torch.full((len(batch),width),-100,dtype=torch.long,device=device)
+            mask=torch.zeros((len(batch),width),dtype=torch.long,device=device)
+            count=0
+            for index,(tokens,labels) in enumerate(batch):
+                ids[index,:len(tokens)]=torch.tensor(tokens,device=device)
+                targets[index,:len(labels)]=torch.tensor(labels,device=device)
+                mask[index,:len(tokens)]=1
+                count+=sum(token != -100 for token in labels)
+            loss=model(input_ids=ids,attention_mask=mask,labels=targets).loss
+            if not torch.isfinite(loss): raise RuntimeError('Training loss is non-finite')
+            weight=count/total_targets
+            (loss*weight).backward()
+            step_loss+=loss.item()*weight
+        torch.nn.utils.clip_grad_norm_(model.parameters(),1.0)
+        lr_used=optimizer.param_groups[0]['lr']
+        optimizer.step(); scheduler.step()
+        print(json.dumps({'step':step,'loss':round(step_loss,5),'learning_rate':lr_used,**memory_metrics(device)}),flush=True)
+        if step % settings['eval_interval']==0 or step==steps:
+            latest_loss=evaluate(torch,model,encoded['valid'],device)
+            latest_step=step
+            if latest_loss < best_loss:
+                best_loss=latest_loss; best_step=step
+            model.save_pretrained(output/f'checkpoint-{step}',safe_serialization=True)
+            state={'best_step':best_step,'latest_step':latest_step,'best_validation_loss':best_loss,
+                   'latest_validation_loss':latest_loss,'policy':settings['checkpoint_policy']}
+            tmp=output/'checkpoint-state.json.tmp'; tmp.write_text(json.dumps(state)); os.replace(tmp,output/'checkpoint-state.json')
+            print(json.dumps({'event':'checkpoint','step':step,'validation_loss':latest_loss,'best_step':best_step,'best_validation_loss':best_loss}),flush=True)
+            model.train()
+    if latest_step != steps or best_step is None:
+        raise RuntimeError('Training did not complete its planned optimizer steps')
+    selected=best_step if settings['checkpoint_policy']=='best_latest' else latest_step
+    shutil.copytree(output/f'checkpoint-{selected}',output/'adapter')
+    write_manifest(output,job,settings,best_loss if settings['checkpoint_policy']=='best_latest' else latest_loss,
+                   best_step=best_step,best_validation_loss=best_loss,latest_step=latest_step,
+                   latest_validation_loss=latest_loss,selected_checkpoint=selected)
+    print(json.dumps({'status':'completed','validation_loss':best_loss if settings['checkpoint_policy']=='best_latest' else latest_loss,
+                      'best_step':best_step,'best_validation_loss':best_loss,'latest_step':latest_step}),flush=True)
+
 
 
 if __name__ == '__main__':

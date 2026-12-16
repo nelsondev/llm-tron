@@ -477,3 +477,11 @@ input[type=checkbox], input[type=radio], input[type=range] { accent-color:var(--
 .model-status--failed { color:#f1a7a7; }
 .model-status__spinner { display:inline-block; width:10px; height:10px; flex:none; margin-right:5px; border:1.5px solid currentColor; border-right-color:transparent; border-radius:50%; vertical-align:-1px; animation:worker-spin .8s linear infinite; }
 @media (prefers-reduced-motion:reduce) { .model-status__spinner { animation-duration:2s; } }
+
+.training-advanced { display:grid; gap:12px; }
+.training-advanced__section { display:grid; gap:12px; padding:16px; border:1px solid var(--ui-rule); background:#1b1923; }
+.training-advanced__section h4 { color:#eee9f1; font-size:13px; font-weight:700; }
+.training-advanced__section p { margin-top:4px; color:#aaa3b3; font-size:12px; line-height:1.5; }
+.training-advanced__grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }
+.training-advanced__section p.training-advanced__hint { margin-top:0; }
+@media (max-width:540px) { .training-advanced__grid { grid-template-columns:1fr; } }

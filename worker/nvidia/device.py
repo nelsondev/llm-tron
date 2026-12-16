@@ -3,6 +3,7 @@ import os
 import subprocess
 import tempfile
 from pathlib import Path
+from functools import lru_cache
 import torch
 
 
@@ -34,7 +35,22 @@ def gpu_cards():
         for i in range(api.device_count()):
             free, total = api.mem_get_info(i)
             cards.append({'name': api.get_device_name(i), 'memory_total_mib': total // 1048576, 'memory_used_mib': (total-free) // 1048576})
-        return ('rocm' if device == 'cuda' and torch.version.hip else device), cards
+        backend = 'rocm' if device == 'cuda' and torch.version.hip else device
+        if backend == 'cuda':
+            try:
+                output = subprocess.run(['nvidia-smi','--query-gpu=name,memory.total,memory.used',
+                    '--format=csv,noheader,nounits'], capture_output=True, text=True, timeout=5, check=True).stdout
+                samples = []
+                for row in output.splitlines():
+                    name, total, used = (value.strip() for value in row.rsplit(',', 2))
+                    samples.append((name, int(total), int(used)))
+                for card in cards:
+                    matches = [sample for sample in samples if sample[0] == card['name']]
+                    if len(matches) == 1:
+                        card['memory_system_total_mib'], card['memory_system_used_mib'] = matches[0][1:]
+            except (OSError, ValueError, subprocess.SubprocessError):
+                pass
+        return backend, cards
 
 
 def peak_memory():
@@ -44,6 +60,21 @@ def peak_memory():
     if selected == 'xpu':
         return torch.xpu.max_memory_allocated()
     raise RuntimeError(f'Unsupported device: {selected}')
+
+
+def memory_metrics(device):
+    api = torch.cuda if device == 'cuda' else torch.xpu
+    metrics = {'gpu_peak_bytes':api.max_memory_allocated(), 'gpu_memory_metric':'peak'}
+    try:
+        metrics['gpu_reserved_peak_bytes'] = api.max_memory_reserved()
+    except (AttributeError, RuntimeError):
+        pass
+    try:
+        free, total = api.mem_get_info()
+        metrics.update(gpu_device_used_bytes=total-free, gpu_device_total_bytes=total)
+    except (AttributeError, RuntimeError):
+        pass
+    return metrics
 
 
 def model_dtype(config, device):
@@ -56,6 +87,7 @@ def model_dtype(config, device):
     return torch.bfloat16
 
 
+@lru_cache(maxsize=1)
 def prepare_cuda_linker():
     """Provide the unversioned driver link Triton needs, including on WSL."""
     try:

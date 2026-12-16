@@ -4,6 +4,7 @@ import base64
 import os
 import queue
 import secrets
+import shutil
 import signal
 import ssl
 import subprocess
@@ -60,7 +61,7 @@ def retry_post(path, value, max_elapsed=120):
 def heartbeat():
     from device import gpu_cards
     backend, cards = gpu_cards()
-    retry_post('/api/v1/worker/heartbeat', {'name': NAME, 'details': {'gpus': cards, 'backend': backend, 'training_supported': bool(cards), 'capabilities':['inference_tasks_v1','dynamic_model_v1'], 'max_seq_length':3072}})
+    retry_post('/api/v1/worker/heartbeat', {'name': NAME, 'details': {'gpus': cards, 'backend': backend, 'training_supported': bool(cards), 'capabilities':['inference_tasks_v1','dynamic_model_v1','advanced_training_v1'], 'max_seq_length':3072}})
     return cards
 
 
@@ -77,6 +78,21 @@ def upload_artifacts(attempt, lease, directory, require_adapter=False, uploaded=
             raise RuntimeError('Training did not produce an adapter')
         return
     candidates = []
+    keep = None
+    job_file = directory / 'job.json'
+    if job_file.is_file():
+        settings = json.loads(job_file.read_text()).get('settings', {})
+        if settings.get('settings_version') == 2 and settings.get('checkpoint_policy') == 'best_latest':
+            state_file = output / 'checkpoint-state.json'
+            if state_file.is_file():
+                state = json.loads(state_file.read_text())
+                best, latest = state.get('best_step'), state.get('latest_step')
+                if any(type(value) is not int or value < 1 for value in (best, latest)):
+                    raise ValueError('Invalid checkpoint retention state')
+                keep = {f'checkpoint-{best}', f'checkpoint-{latest}'}
+            else:
+                keep = set()
+    complete_checkpoints = set()
     manifest = output / 'manifest.json'
     if manifest.is_file():
         candidates.append(manifest)
@@ -86,6 +102,8 @@ def upload_artifacts(attempt, lease, directory, require_adapter=False, uploaded=
     adapter_complete = False
     for folder in sorted(output.iterdir()):
         if not folder.is_dir() or not (folder.name == 'adapter' or (folder.name.startswith('checkpoint-') and folder.name[11:].isdigit())):
+            continue
+        if folder.name.startswith('checkpoint-') and keep is not None and folder.name not in keep:
             continue
         config = folder / 'adapter_config.json'
         weights = folder / 'adapter_model.safetensors'
@@ -102,6 +120,8 @@ def upload_artifacts(attempt, lease, directory, require_adapter=False, uploaded=
         candidates.extend([config, weights])
         if folder.name == 'adapter':
             adapter_complete = True
+        else:
+            complete_checkpoints.add(folder.name)
     if require_adapter and (not adapter_complete or not manifest.is_file()):
         raise RuntimeError('Training did not produce a complete adapter and manifest')
     for path in candidates:
@@ -111,6 +131,31 @@ def upload_artifacts(attempt, lease, directory, require_adapter=False, uploaded=
         report(attempt, lease, 'artifact', name=name, content=base64.b64encode(path.read_bytes()).decode('ascii'))
         if uploaded is not None:
             uploaded.add(name)
+    if keep:
+        if not keep.issubset(complete_checkpoints):
+            raise RuntimeError('Retained checkpoints are incomplete; nothing was pruned')
+        marker = '@retained:' + ','.join(sorted(keep))
+        if uploaded is None or marker not in uploaded:
+            report(attempt, lease, 'prune', keep=sorted(keep))
+            if uploaded is not None:
+                uploaded.add(marker)
+
+
+def cleanup_checkpoints(directory):
+    """Remove superseded local checkpoints only after a terminal result is saved."""
+    output = directory / 'output'
+    state_file = output / 'checkpoint-state.json'
+    job_file = directory / 'job.json'
+    if not state_file.is_file() or not job_file.is_file():
+        return
+    settings = json.loads(job_file.read_text()).get('settings', {})
+    if settings.get('settings_version') != 2 or settings.get('checkpoint_policy') != 'best_latest':
+        return
+    state = json.loads(state_file.read_text())
+    keep = {f"checkpoint-{state['best_step']}", f"checkpoint-{state['latest_step']}"}
+    for folder in output.iterdir():
+        if folder.is_dir() and not folder.is_symlink() and folder.name.startswith('checkpoint-') and folder.name[11:].isdigit() and folder.name not in keep:
+            shutil.rmtree(folder)
 
 
 def save_active(attempt, lease, intent=None):
@@ -131,6 +176,7 @@ def recover():
             if state in ('running', 'cancelling'):
                 upload_artifacts(attempt, lease, WORK / 'runs' / str(attempt), require_adapter=(final == 'completed'))
             report(attempt, lease, 'update', state=final, message='Worker reconnected; exact resume is unavailable' if final == 'interrupted' else '')
+            cleanup_checkpoints(WORK / 'runs' / str(attempt))
         ACTIVE.unlink()
 
 
@@ -221,6 +267,7 @@ def execute(job):
         save_active(attempt, lease, final)
         upload_artifacts(attempt, lease, job_dir, require_adapter=(final == 'completed'), uploaded=uploaded)
         report(attempt, lease, 'update', state=final, message='' if code == 0 else f'Trainer exited with code {code}')
+        cleanup_checkpoints(job_dir)
         ACTIVE.unlink()
     except Exception:
         if process.poll() == 0 and (job_dir / 'output' / 'manifest.json').is_file():
@@ -259,7 +306,7 @@ def main():
                 print('Waiting for at least 2 GiB of free GPU memory', flush=True)
                 time.sleep(30)
                 continue
-            job = post('/api/v1/worker/jobs/claim', {'capabilities':['dynamic_model_v1']})['job']
+            job = post('/api/v1/worker/jobs/claim', {'capabilities':['dynamic_model_v1','advanced_training_v1']})['job']
             if job:
                 execute(job)
             else:

@@ -30,10 +30,12 @@ def create(db, project_id, data):
     if not isinstance(grid, dict):
         raise ValueError('Provide a parameter grid')
     limits = {'steps': lambda v: type(v) is int and 1 <= v <= 10000,
-              'lora_rank': lambda v: type(v) is int and v in (2, 4, 8),
+              'lora_rank': lambda v: type(v) is int and (1 <= v <= 64 if json.loads(source['config']).get('settings_version') == 2 else v in (2, 4, 8)),
               'learning_rate': lambda v: type(v) in (int, float) and math.isfinite(v) and 0.000001 <= v <= 0.001,
               'max_seq_length': lambda v: type(v) is int and v in (512, 1024, 2048, 3072),
               'seed': lambda v: type(v) is int and 0 <= v <= 2**31-1}
+    if json.loads(source['config']).get('budget_mode') == 'epochs' and 'steps' in grid:
+        raise ValueError('Choose step-based training to vary steps in a sweep')
     if not grid or set(grid) - set(limits):
         raise ValueError('Choose supported sweep parameters')
     for key, values in grid.items():
@@ -47,8 +49,9 @@ def create(db, project_id, data):
     for number, values in enumerate(itertools.product(*(grid[k] for k in keys)), 1):
         config = json.loads(source['config'])
         config.update(dict(zip(keys, values)))
-        config['lora_alpha'] = config.get('lora_rank', 8) * 2
-        config['worker_capability'] = 'dynamic_model_v1'
+        if config.get('settings_version') != 2:
+            config['lora_alpha'] = config.get('lora_rank', 8) * 2
+        config['worker_capability'] = 'advanced_training_v1' if config.get('settings_version') == 2 else 'dynamic_model_v1'
         rid = db.execute("INSERT INTO runs(project_id,version_id,name,base_model,config,status) VALUES (?,?,?,?,?,'draft')", (project_id, source['version_id'], f'{name.strip()} · {number}', source['base_model'], canonical(config))).lastrowid
         db.execute('INSERT INTO sweep_runs(sweep_id,run_id) VALUES (?,?)', (sid, rid))
     return sid
