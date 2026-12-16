@@ -42,11 +42,36 @@ export function compactWorkerEvent(message) {
 export function compactWorkerOutput(worker) {
   if (worker?.state!=='online' || !worker.activity) return []
   const activity=worker.activity
-  if (activity.type==='training') return Array.isArray(activity.events) ? activity.events.slice(-100).map(compactWorkerEvent).filter(Boolean) : []
+  if (activity.type==='training') return Array.isArray(activity.events) ? activity.events.slice(-100).filter(message=>{ try { const e=JSON.parse(message); return !(Number.isFinite(e?.step) && Number.isFinite(e?.loss) && e.event!=='checkpoint') } catch { return true } }).map(compactWorkerEvent).filter(Boolean) : []
   try {
     const progress=JSON.parse(activity.progress || '{}')
     if (Number.isFinite(progress.completed) && Number.isFinite(progress.total)) return [`progress · ${progress.completed}/${progress.total}`]
     if (progress.error) return [`error · ${progress.error}`]
   } catch { /* Unstructured progress is omitted in the narrow sidebar. */ }
   return []
+}
+
+export function workerTerminalStats(worker) {
+  if (worker?.state !== 'online') return {steps:null, vmem:null}
+  const activity=worker.activity
+  let steps=null
+  if (activity?.type==='training' && Number.isFinite(activity.steps) && activity.steps>0) {
+    let current=null
+    for (const message of activity.events || []) {
+      try { const event=JSON.parse(message); if (Number.isFinite(event.step) && event.step>=0) current=event.step } catch { /* Ignore non-JSON logs. */ }
+    }
+    if (current!==null) steps={current,total:activity.steps,percent:Math.max(0,Math.min(100,Math.round(current/activity.steps*100)))}
+  }
+  const gpu=worker.details?.gpus?.[0]
+  const total=gpu?.memory_system_total_mib ?? gpu?.memory_total_mib
+  const used=gpu?.memory_system_used_mib ?? gpu?.memory_used_mib
+  const vmem=!gpu?.memory_estimate && Number.isFinite(total) && total>0 && Number.isFinite(used) && used>=0
+    ? {used,total,percent:Math.max(0,Math.min(100,Math.round(used/total*100)))} : null
+  return {steps,vmem}
+}
+
+export function terminalBar(percent, width=10) {
+  const known=Number.isFinite(percent)
+  const amount=known ? Math.round(Math.max(0,Math.min(100,percent))*width/100) : 0
+  return `[${'='.repeat(amount)}${' '.repeat(width-amount)}] ${known ? `${Math.round(Math.max(0,Math.min(100,percent)))}%` : '--'}`
 }
