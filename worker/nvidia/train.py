@@ -60,7 +60,7 @@ def encode_examples(tokenizer, rows, system_prompt, max_tokens):
 
 def train(job_path, output_dir):
     import torch
-    from device import device_name, peak_memory, model_dtype, memory_metrics
+    from device import device_name, peak_memory, model_dtype, memory_metrics, release_unused_cache
     from peft import LoraConfig, get_peft_model
     from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, set_seed
 
@@ -125,7 +125,10 @@ def train(job_path, output_dir):
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
             optimizer.step()
-            print(json.dumps({'step': step, 'loss': round(loss.item(), 5), **memory_metrics(device)}), flush=True)
+            value=round(loss.item(), 5)
+            del loss, input_ids, target
+            released=release_unused_cache(device,step)
+            print(json.dumps({'step': step, 'loss': value, 'gpu_cache_released':released, **memory_metrics(device)}), flush=True)
             if step % max(1, steps // 2) == 0 or step == steps:
                 model.save_pretrained(output / f'checkpoint-{step}', safe_serialization=True)
         validation_loss = evaluate(torch, model, encoded['valid'], device)
@@ -166,7 +169,7 @@ def write_manifest(output, job, settings, validation_loss, **extra):
 
 def train_advanced(torch, model, tokenizer, encoded, settings, device, output, job, lengths):
     from training_plan import batches, lr_multiplier
-    from device import memory_metrics
+    from device import memory_metrics, release_unused_cache
     steps = settings['steps']
     optimizer = torch.optim.AdamW(model.parameters(), lr=settings['learning_rate'], weight_decay=settings['weight_decay'])
     warmup = round(steps * settings['warmup_ratio'])
@@ -183,7 +186,8 @@ def train_advanced(torch, model, tokenizer, encoded, settings, device, output, j
             raise ValueError('Training batch has no assistant target tokens')
         step_loss = 0.0
         for batch in microbatches:
-            width=max(len(tokens) for tokens,_ in batch)
+            # Reuse a small set of padded shapes to reduce allocator fragmentation.
+            width=min(job.get('max_seq_length', MAX_TOKENS), ((max(len(tokens) for tokens,_ in batch)+63)//64)*64)
             ids=torch.full((len(batch),width),pad_id,dtype=torch.long,device=device)
             targets=torch.full((len(batch),width),-100,dtype=torch.long,device=device)
             mask=torch.zeros((len(batch),width),dtype=torch.long,device=device)
@@ -201,7 +205,9 @@ def train_advanced(torch, model, tokenizer, encoded, settings, device, output, j
         torch.nn.utils.clip_grad_norm_(model.parameters(),1.0)
         lr_used=optimizer.param_groups[0]['lr']
         optimizer.step(); scheduler.step()
-        print(json.dumps({'step':step,'loss':round(step_loss,5),'learning_rate':lr_used,**memory_metrics(device)}),flush=True)
+        del loss, ids, targets, mask
+        released=release_unused_cache(device,step)
+        print(json.dumps({'step':step,'loss':round(step_loss,5),'learning_rate':lr_used,'gpu_cache_released':released,**memory_metrics(device)}),flush=True)
         if step % settings['eval_interval']==0 or step==steps:
             latest_loss=evaluate(torch,model,encoded['valid'],device)
             latest_step=step

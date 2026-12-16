@@ -66,7 +66,11 @@ def memory_metrics(device):
     api = torch.cuda if device == 'cuda' else torch.xpu
     metrics = {'gpu_peak_bytes':api.max_memory_allocated(), 'gpu_memory_metric':'peak'}
     try:
+        metrics['gpu_allocated_bytes'] = api.memory_allocated()
+        metrics['gpu_reserved_bytes'] = api.memory_reserved()
         metrics['gpu_reserved_peak_bytes'] = api.max_memory_reserved()
+        stats = api.memory_stats()
+        metrics['gpu_inactive_split_bytes'] = stats.get('inactive_split_bytes.all.current', 0)
     except (AttributeError, RuntimeError):
         pass
     try:
@@ -108,3 +112,18 @@ def prepare_cuda_linker():
     except (OSError, subprocess.SubprocessError):
         # PyTorch can still find the driver through the system linker paths.
         return
+
+
+def release_unused_cache(device, step):
+    """Release unused CUDA cache periodically under substantial memory pressure."""
+    if device != 'cuda' or torch.version.hip or step % 5:
+        return False
+    try:
+        reserved=torch.cuda.memory_reserved(); allocated=torch.cuda.memory_allocated()
+        _,total=torch.cuda.mem_get_info()
+        if total > 0 and reserved > total * .75 and reserved - allocated > 1024**3:
+            torch.cuda.empty_cache()
+            return True
+    except (AttributeError, RuntimeError):
+        pass
+    return False

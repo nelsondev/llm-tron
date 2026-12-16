@@ -15,6 +15,8 @@ def install(db):
         study_id INTEGER NOT NULL REFERENCES optimization_studies(id), number INTEGER NOT NULL,
         run_id INTEGER NOT NULL UNIQUE REFERENCES runs(id), params TEXT NOT NULL,
         PRIMARY KEY(study_id,number))''')
+    if 'pruned_at_step' not in {r['name'] for r in db.execute('PRAGMA table_info(optimization_trials)')}:
+        db.execute('ALTER TABLE optimization_trials ADD COLUMN pruned_at_step INTEGER')
 
 
 def create(db, project_id, source_id, name, data):
@@ -56,8 +58,12 @@ def details(db, project_id, study_id):
         raise LookupError('Optimization study not found')
     value = dict(study); value['search_space'] = json.loads(value['search_space'])
     trials = []
-    for row in db.execute('SELECT t.number,t.params,r.* FROM optimization_trials t JOIN runs r ON r.id=t.run_id WHERE t.study_id=? ORDER BY t.number', (study_id,)):
+    for row in db.execute('SELECT t.number,t.params,t.pruned_at_step,r.* FROM optimization_trials t JOIN runs r ON r.id=t.run_id WHERE t.study_id=? ORDER BY t.number', (study_id,)):
         trial = dict(row); trial['params'] = json.loads(trial['params']); trial['config'] = json.loads(trial['config'])
+        if trial['pruned_at_step'] is not None and trial['status'] in ('cancelled', 'cancelling'):
+            trial['display_status'] = 'pruned' if trial['status'] == 'cancelled' else 'pruning'
+        else:
+            trial['display_status'] = trial['status']
         trial['validation_loss'] = score(db, trial['id'], trial['config']) if trial['status'] == 'completed' else None
         trials.append(trial)
     return {'study': value, 'trials': trials}
@@ -126,3 +132,51 @@ def schedule(db):
             db.execute("UPDATE optimization_studies SET state='failed' WHERE id=?", (study['id'],))
             db.execute("INSERT INTO job_attempts(run_id,lease_hash,state,error) VALUES (?,?,?,?)", (rid, '', 'failed', str(exc)[:4000]))
         return
+
+
+def intermediate_values(db, run_id):
+    attempt = db.execute('SELECT id FROM job_attempts WHERE run_id=? ORDER BY id DESC LIMIT 1', (run_id,)).fetchone()
+    if not attempt: return {}
+    values = {}
+    for row in db.execute("SELECT message FROM job_events WHERE attempt_id=? AND kind='log' AND instr(message, '\"validation_loss\"') > 0 ORDER BY id", (attempt['id'],)):
+        try:
+            event=json.loads(row['message']); step=event.get('step'); loss=event.get('validation_loss')
+            if event.get('event')=='checkpoint' and type(step) is int and step>=0 and type(loss) in (int,float) and math.isfinite(loss):
+                values[step]=loss
+        except (ValueError, TypeError, AttributeError): pass
+    return values
+
+
+def maybe_prune(db, attempt_id, events):
+    """Stop an unpromising Optuna trial after a recorded validation checkpoint."""
+    has_checkpoint=False
+    for event in events:
+        try:
+            data=json.loads(event.get('message',''))
+            if isinstance(data,dict) and data.get('event')=='checkpoint' and type(data.get('step')) is int and type(data.get('validation_loss')) in (int,float) and math.isfinite(data['validation_loss']):
+                has_checkpoint=True; break
+        except (ValueError,TypeError,AttributeError): pass
+    if not has_checkpoint: return
+    install(db)
+    row=db.execute("""SELECT t.study_id,t.run_id,s.project_id,r.config FROM job_attempts a
+        JOIN optimization_trials t ON t.run_id=a.run_id JOIN optimization_studies s ON s.id=t.study_id
+        JOIN runs r ON r.id=t.run_id WHERE a.id=? AND a.state='running' AND r.status='running'
+        AND s.state='running' AND s.deleted_at IS NULL AND t.pruned_at_step IS NULL""",(attempt_id,)).fetchone()
+    if not row: return
+    config=json.loads(row['config']); current=intermediate_values(db,row['run_id'])
+    if not current or max(current)>=config.get('steps',0): return
+    group=details(db,row['project_id'],row['study_id'])
+    completed=[t for t in group['trials'] if t['status']=='completed' and t['validation_loss'] is not None]
+    if len(completed)<3: return
+    import optuna
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    study=optuna.create_study(direction='minimize',pruner=optuna.pruners.MedianPruner(n_startup_trials=3,n_warmup_steps=60,n_min_trials=3))
+    for trial in completed:
+        study.add_trial(optuna.trial.create_trial(value=trial['validation_loss'],intermediate_values=intermediate_values(db,trial['id'])))
+    candidate=study.ask()
+    for step,loss in sorted(current.items()): candidate.report(loss,step)
+    if candidate.should_prune():
+        step=max(current)
+        db.execute('UPDATE optimization_trials SET pruned_at_step=? WHERE run_id=? AND pruned_at_step IS NULL',(step,row['run_id']))
+        jobs.cancel_run(db,row['project_id'],row['run_id'])
+        db.execute("INSERT INTO job_events(attempt_id,kind,message) VALUES (?,'state',?)",(attempt_id,f'Optuna pruned at step {step}: validation loss exceeded the median of completed trials'))

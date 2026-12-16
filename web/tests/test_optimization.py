@@ -41,6 +41,27 @@ class OptimizationTest(unittest.TestCase):
         self.assertEqual(group['study']['state'],'cancelled'); self.assertEqual(group['trials'][1]['status'],'cancelled')
         optimization.schedule(db); self.assertEqual(len(optimization.details(db,1,sid)['trials']),2)
 
+    def test_prunes_only_after_comparable_completed_trials(self):
+        db=self.db
+        config=json.loads(db.execute('SELECT config FROM runs WHERE id=1').fetchone()[0]);config['steps']=200
+        db.execute('UPDATE runs SET config=? WHERE id=1',(canonical(config),))
+        sid=optimization.create(db,1,1,'pruning',{'trial_limit':5,'space':{'steps':[150,200]}})
+        optimization.start(db,1,sid)
+        for index in range(4):
+            optimization.schedule(db)
+            trial=optimization.details(db,1,sid)['trials'][-1]; run_id=trial['id']
+            state='completed' if index<3 else 'running'
+            db.execute('UPDATE runs SET status=? WHERE id=?',(state,run_id))
+            attempt=db.execute('INSERT INTO job_attempts(run_id,lease_hash,state) VALUES (?,?,?)',(run_id,'hash',state)).lastrowid
+            event={'event':'checkpoint','step':60,'validation_loss':1.0 if index<3 else 2.0}
+            db.execute("INSERT INTO job_events(attempt_id,kind,message) VALUES (?,'log',?)",(attempt,json.dumps(event)))
+        optimization.maybe_prune(db,attempt,[{'message':json.dumps(event)}])
+        group=optimization.details(db,1,sid); last=group['trials'][-1]
+        self.assertEqual(last['pruned_at_step'],60); self.assertEqual(last['display_status'],'pruning')
+        self.assertEqual(db.execute('SELECT state FROM job_attempts WHERE id=?',(attempt,)).fetchone()[0],'cancelling')
+        optimization.maybe_prune(db,attempt,[{'message':json.dumps(event)}])
+        self.assertEqual(db.execute("SELECT count(*) FROM job_events WHERE attempt_id=? AND kind='state'",(attempt,)).fetchone()[0],1)
+
     def test_optuna_suggests_integer_step_budgets(self):
         db=self.db
         data={'trial_limit':2,'space':{'steps':[50,75]}}

@@ -366,6 +366,7 @@ def handler_for(db_path):
                                 jobs.append_events(db, attempt_id, data.get('lease'), data['events'])
                             else:
                                 jobs.append_event(db, attempt_id, data.get('lease'), data.get('message'), data.get('event_key'))
+                            optimization.maybe_prune(db, attempt_id, data.get('events') if 'events' in data else [{'message':data.get('message')}])
                         else:
                             jobs.update_attempt(db, attempt_id, data.get('lease'), data.get('state'), data.get('message', ''))
                         db.commit()
