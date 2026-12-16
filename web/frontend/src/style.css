@@ -472,3 +472,8 @@ input[type=checkbox], input[type=radio], input[type=range] { accent-color:var(--
 .file-drop__name { max-width:100%; overflow-wrap:anywhere; font-size:13px; font-weight:600; color:#e6e2eb; }
 .file-drop__name span { color:#9bd8f3; }
 .file-drop__hint { font-size:11px; color:#a39cab; }
+
+.model-status--pending { color:#9bd8f3; }
+.model-status--failed { color:#f1a7a7; }
+.model-status__spinner { display:inline-block; width:10px; height:10px; flex:none; margin-right:5px; border:1.5px solid currentColor; border-right-color:transparent; border-radius:50%; vertical-align:-1px; animation:worker-spin .8s linear infinite; }
+@media (prefers-reduced-motion:reduce) { .model-status__spinner { animation-duration:2s; } }
