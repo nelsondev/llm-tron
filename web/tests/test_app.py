@@ -168,6 +168,29 @@ class ProjectAPITest(unittest.TestCase):
         self.assertEqual(len(visible),4)
         self.assertTrue(all(r['sweep_id']==group['sweep']['id'] for r in visible))
 
+    def test_optuna_workflow_creates_and_schedules_trials(self):
+        with patch.dict(os.environ, {'LLM_TRON_WORKER_TOKEN':'worker','LLM_TRON_TRAINING_ENABLED':'1'}):
+            _,project=self.request('POST','/api/v1/projects',{'name':'Optimize','task_type':'text'})
+            base=f"/api/v1/projects/{project['id']}"
+            for n in range(10): self.request('POST',base+'/examples',{'input':f'input {n}','output':'output'})
+            _,version=self.request('POST',base+'/versions',{'name':'snapshot'})
+            config={'settings_version':2,'budget_mode':'epochs','epochs':2,'steps':10,'batch_size':1,
+                    'gradient_accumulation_steps':1,'lora_rank':8,'lora_alpha':16,'lora_dropout':.05,
+                    'learning_rate':.0001,'scheduler':'cosine','warmup_ratio':.05,'weight_decay':.01,
+                    'eval_interval':2,'checkpoint_policy':'best_latest'}
+            payload={'name':'study','base_model':'HuggingFaceTB/SmolLM2-135M-Instruct','version_id':version['id'],
+                     'config':config,'optimization':{'trial_limit':3,'space':{'learning_rate':[.00001,.0005]}}}
+            status,group=self.request('POST',base+'/runs',payload)
+            self.assertEqual(status,201,group); sid=group['study']['id']
+            self.assertEqual(group['study']['state'],'draft');self.assertEqual(group['trials'],[])
+            self.assertEqual(self.request('POST',base+f'/optimizations/{sid}/start',{})[0],200)
+            auth='Bearer worker'; claim='/api/v1/worker/jobs/claim'
+            job=self.request('POST',claim,{'capabilities':['advanced_training_v1']},authorization=auth)[1]['job']
+            self.assertIsNotNone(job);self.assertEqual(job['run']['name'],'study · trial 1')
+            listed=self.request('GET',base+'/runs')[1]['runs'];self.assertEqual(listed[0]['optimization_id'],sid)
+            self.assertEqual(self.request('POST',base+f'/optimizations/{sid}/cancel',{})[0],200)
+            self.assertEqual(self.request('POST',f"/api/v1/worker/jobs/{job['attempt_id']}/status",{'lease':job['lease']},authorization=auth)[1]['state'],'cancelling')
+
     def test_advanced_run_is_capability_gated_and_prunes_only_its_old_checkpoints(self):
         with patch.dict(os.environ, {'LLM_TRON_WORKER_TOKEN':'worker','LLM_TRON_TRAINING_ENABLED':'1'}):
             _,project=self.request('POST','/api/v1/projects',{'name':'Advanced','task_type':'text'})

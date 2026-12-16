@@ -86,6 +86,8 @@ def claim_next(db, worker_capabilities=None):
         return None
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='worker_tasks'").fetchone() and db.execute("SELECT 1 FROM worker_tasks WHERE state IN ('running','cancelling')").fetchone():
         return None
+    from . import optimization
+    optimization.schedule(db)
     capabilities = worker_capabilities or []
     run = next((row for row in db.execute("SELECT * FROM runs WHERE status='queued' ORDER BY id")
                 if not json.loads(row['config']).get('worker_capability') or json.loads(row['config']).get('worker_capability') in capabilities), None)

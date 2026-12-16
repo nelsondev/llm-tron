@@ -13,7 +13,7 @@ from urllib.error import URLError
 
 from .training_options import advanced_options
 from .store import database, require_project, project_data, example_data, import_examples, create_version, canonical
-from . import jobs, tasks, sweeps, worker_auth
+from . import jobs, tasks, sweeps, optimization, worker_auth
 from .model_search import search_models
 from .export_dataset import export_version
 from .validation import validate_label
@@ -406,6 +406,28 @@ def handler_for(db_path):
                     self.end_headers()
                     self.wfile.write(content)
                     return
+                match_study = re.fullmatch(r'/api/v1/projects/(\d+)/optimizations(?:/(\d+)(?:/(start|cancel))?)?', path)
+                if match_study:
+                    pid, sid, action = match_study.groups()
+                    require_project(db, pid); optimization.install(db)
+                    if method == 'GET' and not sid:
+                        rows = db.execute('SELECT id FROM optimization_studies WHERE project_id=? AND deleted_at IS NULL ORDER BY id DESC', (pid,)).fetchall()
+                        return self.send_json(200, {'studies': [optimization.details(db, pid, row['id']) for row in rows]})
+                    if method == 'GET' and sid and not action:
+                        return self.send_json(200, optimization.details(db, pid, sid))
+                    if method == 'POST' and sid and action:
+                        self.read_json()
+                        if not training_enabled: return self.send_json(503, {'error': 'Training is disabled'})
+                        db.commit(); db.execute('BEGIN IMMEDIATE')
+                        (optimization.start if action == 'start' else optimization.cancel)(db, pid, sid)
+                        db.commit(); return self.send_json(200, optimization.details(db, pid, sid))
+                    if method == 'DELETE' and sid and not action:
+                        group = optimization.details(db, pid, sid)
+                        if group['study']['state'] == 'running' or any(t['status'] in ('queued','preparing','running','cancelling') for t in group['trials']):
+                            raise ValueError('Cancel the study and wait for its trial to stop before removing it')
+                        db.execute('UPDATE optimization_studies SET deleted_at=CURRENT_TIMESTAMP WHERE id=?', (sid,)); db.commit()
+                        return self.send_json(200, {'ok': True})
+                    raise LookupError('Not found')
                 match_sweep = re.fullmatch(r'/api/v1/projects/(\d+)/sweeps(?:/(\d+)(?:/(queue|cancel))?)?', path)
                 if match_sweep:
                     pid, sid, action = match_sweep.groups()
@@ -720,8 +742,8 @@ def handler_for(db_path):
                     return self.send_json(200,{'ok':True})
                 if resource == 'runs' and not item_id:
                     if method == 'GET':
-                        sweeps.install(db)
-                        rows = db.execute('SELECT r.*, (SELECT sr.sweep_id FROM sweep_runs sr JOIN sweeps s ON s.id=sr.sweep_id WHERE sr.run_id=r.id AND s.deleted_at IS NULL LIMIT 1) AS sweep_id FROM runs r WHERE r.project_id=? AND r.deleted_at IS NULL ORDER BY r.id DESC', (pid,))
+                        sweeps.install(db); optimization.install(db)
+                        rows = db.execute('SELECT r.*, (SELECT sr.sweep_id FROM sweep_runs sr JOIN sweeps s ON s.id=sr.sweep_id WHERE sr.run_id=r.id AND s.deleted_at IS NULL LIMIT 1) AS sweep_id, (SELECT ot.study_id FROM optimization_trials ot JOIN optimization_studies os ON os.id=ot.study_id WHERE ot.run_id=r.id AND os.deleted_at IS NULL LIMIT 1) AS optimization_id FROM runs r WHERE r.project_id=? AND r.deleted_at IS NULL ORDER BY r.id DESC', (pid,))
                         return self.send_json(200, {'runs': [dict(r) for r in rows]})
                     if method == 'POST':
                         data = self.read_json()
@@ -800,7 +822,9 @@ def handler_for(db_path):
                         limit_row = db.execute("SELECT value FROM app_settings WHERE key='max_sequence_length'").fetchone()
                         if limit_row and config.get('max_seq_length',512) > int(limit_row['value']):
                             raise ValueError('Sequence length exceeds the workspace GPU limit in settings')
+                        optimization_data = data.get('optimization')
                         sweep_grid = data.get('sweep_grid')
+                        if optimization_data is not None and sweep_grid is not None: raise ValueError('Choose one training workflow')
                         if sweep_grid is not None:
                             if not isinstance(sweep_grid, dict) or not sweep_grid:
                                 raise ValueError('Select at least one parameter to sweep')
@@ -810,6 +834,11 @@ def handler_for(db_path):
                                 raise ValueError('Sweep sequence length exceeds the workspace GPU limit in settings')
                             sweeps.install(db); jobs.install(db)
                         cur = db.execute('INSERT INTO runs (project_id,version_id,name,base_model,config,status) VALUES (?,?,?,?,?,?)', (pid, vid, name.strip(), model.strip(), canonical(config), 'draft'))
+                        if optimization_data is not None:
+                            sid = optimization.create(db, pid, cur.lastrowid, name.strip(), optimization_data)
+                            db.execute('UPDATE runs SET deleted_at=CURRENT_TIMESTAMP WHERE id=?', (cur.lastrowid,))
+                            result = optimization.details(db, pid, sid); db.commit()
+                            return self.send_json(201, result)
                         if sweep_grid is not None:
                             sid = sweeps.create(db, pid, {'name':name.strip(), 'source_run_id':cur.lastrowid, 'grid':sweep_grid})
                             # Keep the source for provenance without presenting an extra standalone run.
@@ -842,7 +871,7 @@ def handler_for(db_path):
 def main():
     db_path = Path(os.environ.get('LLM_TRON_DATA_DIR', Path.home() / '.local/share/llm-tron')) / 'llm-tron.sqlite3'
     with database(db_path) as db:
-        jobs.install(db); tasks.install(db); sweeps.install(db)
+        jobs.install(db); tasks.install(db); sweeps.install(db); optimization.install(db)
     host = os.environ.get('LLM_TRON_HOST', '127.0.0.1')
     port = int(os.environ.get('LLM_TRON_PORT', '8765'))
     print(f'LLM-Tron listening on http://{host}:{port} (data: {db_path})', flush=True)

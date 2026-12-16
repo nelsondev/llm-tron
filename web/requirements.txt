@@ -8,3 +8,5 @@ argon2-cffi==25.1.0
 waitress==3.0.2
 
 jsonschema==4.26.0
+
+optuna==4.8.0
