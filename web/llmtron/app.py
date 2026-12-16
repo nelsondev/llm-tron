@@ -340,8 +340,12 @@ def handler_for(db_path):
                         data = self.read_json(MAX_ARTIFACT_BODY if action == 'artifact' else MAX_BODY)
                         if action == 'status':
                             state = jobs.attempt_status(db, attempt_id, data.get('lease'))
+                            if 'paused' in data:
+                                if type(data['paused']) is not bool: raise ValueError('Invalid pause acknowledgement')
+                                db.execute('UPDATE runs SET pause_acknowledged=? WHERE id=(SELECT run_id FROM job_attempts WHERE id=?)', (int(data['paused']), attempt_id))
+                            pause = db.execute('SELECT r.pause_requested FROM runs r JOIN job_attempts a ON a.run_id=r.id WHERE a.id=?',(attempt_id,)).fetchone()
                             db.commit()
-                            return self.send_json(200, {'state': state})
+                            return self.send_json(200, {'state': state, 'pause_requested': bool(pause['pause_requested'])})
                         if action == 'prune':
                             state = jobs.attempt_status(db, attempt_id, data.get('lease'))
                             if state not in ('running', 'cancelling'):
@@ -441,7 +445,7 @@ def handler_for(db_path):
                     self.end_headers()
                     self.wfile.write(content)
                     return
-                match_study = re.fullmatch(r'/api/v1/projects/(\d+)/optimizations(?:/(\d+)(?:/(start|cancel|prune-adapters))?)?', path)
+                match_study = re.fullmatch(r'/api/v1/projects/(\d+)/optimizations(?:/(\d+)(?:/(start|cancel|pause|resume|prune-adapters))?)?', path)
                 if match_study:
                     pid, sid, action = match_study.groups()
                     require_project(db, pid); optimization.install(db)
@@ -458,12 +462,12 @@ def handler_for(db_path):
                             result=optimization.prune_adapters(db,pid,sid); db.commit()
                             storage_cleanup.clean_web(db,Path(db_path).parent); db.commit()
                             return self.send_json(200,result)
-                        (optimization.start if action == 'start' else optimization.cancel)(db, pid, sid)
+                        (optimization.set_pause(db,pid,sid,action=='pause') if action in ('pause','resume') else (optimization.start if action == 'start' else optimization.cancel)(db, pid, sid))
                         db.commit(); return self.send_json(200, optimization.details(db, pid, sid))
                     if method == 'DELETE' and sid and not action:
                         db.commit(); db.execute('BEGIN IMMEDIATE')
                         group = optimization.details(db, pid, sid)
-                        if group['study']['state'] == 'running' or any(t['status'] in ('queued','preparing','running','cancelling') for t in group['trials']):
+                        if group['study']['state'] in ('running','paused') or any(t['status'] in ('queued','preparing','running','cancelling') for t in group['trials']):
                             raise ValueError('Cancel the study and wait for its trial to stop before removing it')
                         jobs.install(db); tasks.install(db)
                         run_ids=[t['id'] for t in group['trials']] + [group['study']['source_run_id']]
@@ -473,14 +477,14 @@ def handler_for(db_path):
                         db.commit(); storage_cleanup.clean_web(db,Path(db_path).parent); db.commit()
                         return self.send_json(200, {'ok': True})
                     raise LookupError('Not found')
-                match_action = re.fullmatch(r'/api/v1/projects/(\d+)/runs/(\d+)/(queue|cancel|rerun)', path)
+                match_action = re.fullmatch(r'/api/v1/projects/(\d+)/runs/(\d+)/(queue|cancel|rerun|pause|resume)', path)
                 if match_action and method == 'POST':
                     if not training_enabled:
                         return self.send_json(503, {'error': 'Training is disabled'})
                     project_id, run_id, action = match_action.groups()
                     self.read_json()
                     jobs.install(db)
-                    if action in ('queue','rerun'):
+                    if action in ('queue','rerun','pause','resume'):
                         db.commit(); db.execute('BEGIN IMMEDIATE')
                     if action == 'rerun':
                         old = db.execute('SELECT * FROM runs WHERE id=? AND project_id=? AND deleted_at IS NULL', (run_id, project_id)).fetchone()
@@ -501,6 +505,8 @@ def handler_for(db_path):
                         if run['base_model'] != 'HuggingFaceTB/SmolLM2-135M-Instruct' and run_config.get('worker_capability') not in ('dynamic_model_v1','advanced_training_v1','auto_training_v1','auto_sequence_v1','attention_backend_v1','adapter_regularization_v1'):
                             raise ValueError('This model requires a dynamically compatible worker')
                         jobs.queue_run(db, project_id, run_id)
+                    elif action in ('pause','resume'):
+                        jobs.set_pause(db, project_id, run_id, action == 'pause')
                     else:
                         jobs.cancel_run(db, project_id, run_id)
                     db.commit()
@@ -533,9 +539,17 @@ def handler_for(db_path):
                     db.commit()
                     pending_tasks=[r['task_id'] for r in db.execute('SELECT task_id FROM task_cleanup_queue ORDER BY task_id LIMIT 50')]
                     return self.send_json(200, {'ok': True, 'cleanup_attempts':pending, 'cleanup_tasks':pending_tasks})
+                if path == '/api/v1/queue' and method == 'POST':
+                    data = self.read_json()
+                    if type(data.get('paused')) is not bool: raise ValueError('Provide a queue pause state')
+                    db.commit(); db.execute('BEGIN IMMEDIATE')
+                    optimization.install(db)
+                    jobs.set_queue_paused(db,data['paused'])
+                    db.commit()
+                    return self.send_json(200, {'paused': data['paused']})
                 if path == '/api/v1/capabilities' and method == 'GET':
                     worker = db.execute("SELECT *, (julianday('now') - julianday(last_seen)) * 86400 AS age FROM worker_status WHERE id=1").fetchone()
-                    info = {'state': 'online' if worker and worker['age'] < 90 else 'offline', 'name': worker['name'] if worker else None, 'last_seen': worker['last_seen'] if worker else None, 'details': json.loads(worker['details']) if worker else {}}
+                    info = {'queue_paused': jobs.queue_paused(db), 'state': 'online' if worker and worker['age'] < 90 else 'offline', 'name': worker['name'] if worker else None, 'last_seen': worker['last_seen'] if worker else None, 'details': json.loads(worker['details']) if worker else {}}
                     jobs.install(db); tasks.install(db)
                     active_run = db.execute("SELECT r.id,r.name,r.project_id,r.status,r.config,p.name AS project_name FROM runs r JOIN projects p ON p.id=r.project_id WHERE r.status IN ('preparing','running','cancelling') ORDER BY r.id LIMIT 1").fetchone()
                     active_task = db.execute("SELECT t.id,t.kind,t.project_id,t.state,t.progress,p.name AS project_name FROM worker_tasks t LEFT JOIN projects p ON p.id=t.project_id WHERE t.state IN ('running','cancelling') ORDER BY t.id LIMIT 1").fetchone()

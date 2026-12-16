@@ -24,6 +24,9 @@ def install(db):
     if 'event_key' not in {r['name'] for r in db.execute('PRAGMA table_info(job_events)')}:
         db.execute('ALTER TABLE job_events ADD COLUMN event_key TEXT')
     db.execute('CREATE UNIQUE INDEX IF NOT EXISTS job_events_idempotency ON job_events(attempt_id,event_key) WHERE event_key IS NOT NULL')
+    columns = {r['name'] for r in db.execute('PRAGMA table_info(runs)')}
+    if 'pause_requested' not in columns: db.execute('ALTER TABLE runs ADD COLUMN pause_requested INTEGER NOT NULL DEFAULT 0')
+    if 'pause_acknowledged' not in columns: db.execute('ALTER TABLE runs ADD COLUMN pause_acknowledged INTEGER NOT NULL DEFAULT 0')
     from . import storage_cleanup
     storage_cleanup.install(db)
     db.execute('CREATE TABLE IF NOT EXISTS attempt_counter (id INTEGER PRIMARY KEY CHECK(id=1), value INTEGER NOT NULL)')
@@ -85,6 +88,26 @@ def queue_run(db, project_id, run_id):
         raise JobConflict('Run changed while queueing')
 
 
+def queue_paused(db):
+    row = db.execute("SELECT value FROM app_settings WHERE key='queue_paused_at'").fetchone()
+    return bool(row and row['value'])
+
+
+def set_queue_paused(db, paused):
+    if paused:
+        db.execute("INSERT OR IGNORE INTO app_settings(key,value) VALUES ('queue_paused_at',CURRENT_TIMESTAMP)")
+    else:
+        row = db.execute("SELECT value FROM app_settings WHERE key='queue_paused_at'").fetchone()
+        if row:
+            db.execute("""UPDATE optimization_studies SET started_at=datetime(started_at, '+' ||
+                MAX(0,CAST((julianday('now')-julianday(MAX(started_at,?)))*86400 AS INTEGER)) || ' seconds')
+                WHERE state='running' AND started_at IS NOT NULL""", (row['value'],))
+            db.execute("""UPDATE optimization_studies SET started_at=datetime(started_at, '+' ||
+                MAX(0,CAST((julianday(paused_at)-julianday(MAX(started_at,?)))*86400 AS INTEGER)) || ' seconds')
+                WHERE state='paused' AND started_at IS NOT NULL AND paused_at IS NOT NULL""", (row['value'],))
+            db.execute("DELETE FROM app_settings WHERE key='queue_paused_at'")
+
+
 def claim_next(db, worker_capabilities=None):
     """Claim one job under a write lock; never includes final test examples."""
     db.execute('BEGIN IMMEDIATE')
@@ -98,10 +121,11 @@ def claim_next(db, worker_capabilities=None):
         return None
     if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='worker_tasks'").fetchone() and db.execute("SELECT 1 FROM worker_tasks WHERE state IN ('running','cancelling')").fetchone():
         return None
+    if queue_paused(db): return None
     from . import optimization
     optimization.schedule(db)
     capabilities = worker_capabilities or []
-    run = next((row for row in db.execute("SELECT * FROM runs WHERE status='queued' ORDER BY id")
+    run = next((row for row in db.execute("SELECT * FROM runs WHERE status='queued' AND pause_requested=0 ORDER BY id")
                 if not json.loads(row['config']).get('worker_capability') or json.loads(row['config']).get('worker_capability') in capabilities), None)
     if not run:
         return None
@@ -136,7 +160,7 @@ def update_attempt(db, attempt_id, lease, state, message=''):
                          (state, message if state == 'failed' else '', attempt_id, row['state']))
     if changed.rowcount != 1:
         raise JobConflict('Job state changed concurrently')
-    db.execute('UPDATE runs SET status=? WHERE id=?', (state, row['run_id']))
+    db.execute("UPDATE runs SET status=?, pause_requested=CASE WHEN ? IN ('completed','failed','interrupted','cancelled') THEN 0 ELSE pause_requested END, pause_acknowledged=CASE WHEN ? IN ('completed','failed','interrupted','cancelled') THEN 0 ELSE pause_acknowledged END WHERE id=?", (state, state, state, row['run_id']))
     db.execute('INSERT INTO job_events (attempt_id,kind,message) VALUES (?,?,?)', (attempt_id, 'state', message or state))
 
 
@@ -145,12 +169,26 @@ def cancel_run(db, project_id, run_id):
     if row is None:
         raise LookupError('Run not found')
     if row['status'] == 'queued':
-        db.execute("UPDATE runs SET status='cancelled' WHERE id=? AND status='queued'", (run_id,))
+        db.execute("UPDATE runs SET status='cancelled',pause_requested=0,pause_acknowledged=0 WHERE id=? AND status='queued'", (run_id,))
     elif row['status'] in ('preparing', 'running'):
         db.execute("UPDATE job_attempts SET state='cancelling',updated_at=CURRENT_TIMESTAMP WHERE run_id=? AND state IN ('preparing','running')", (run_id,))
         db.execute("UPDATE runs SET status='cancelling' WHERE id=? AND status IN ('preparing','running')", (run_id,))
     else:
         raise JobConflict('Run cannot be cancelled in its current state')
+
+
+def set_pause(db, project_id, run_id, pause, from_study=False):
+    row = db.execute('SELECT status, pause_requested FROM runs WHERE id=? AND project_id=? AND deleted_at IS NULL', (run_id, project_id)).fetchone()
+    if not row: raise LookupError('Run not found')
+    if row['status'] not in ('queued', 'preparing', 'running'): raise JobConflict('Only queued or active runs can be paused or resumed')
+    if bool(row['pause_requested']) == pause: raise JobConflict('Run is already in the requested state')
+    if not pause and not from_study and db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='optimization_trials'").fetchone() and db.execute("SELECT 1 FROM optimization_trials t JOIN optimization_studies s ON s.id=t.study_id WHERE t.run_id=? AND s.state='paused'", (run_id,)).fetchone():
+        raise JobConflict('Resume the study to resume its trial')
+    if pause and row['status'] != 'queued':
+        worker = db.execute("SELECT details, (julianday('now')-julianday(last_seen))*86400 AS age FROM worker_status WHERE id=1").fetchone()
+        if not worker or worker['age'] >= 90 or 'pause_training_v1' not in json.loads(worker['details']).get('capabilities', []):
+            raise JobConflict('The connected worker must be updated to pause an active run')
+    db.execute("UPDATE runs SET pause_requested=?, pause_acknowledged=CASE WHEN status='queued' THEN ? ELSE pause_acknowledged END WHERE id=?", (int(pause),int(pause),run_id))
 
 
 def attempt_status(db, attempt_id, lease):

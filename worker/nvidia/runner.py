@@ -112,7 +112,7 @@ def retry_post(path, value, max_elapsed=120):
 def heartbeat():
     from device import gpu_cards
     backend, cards = gpu_cards()
-    response=retry_post('/api/v1/worker/heartbeat', {'name': NAME, 'details': {'gpus': cards, 'backend': backend, 'training_supported': bool(cards), 'capabilities':['inference_tasks_v1','dynamic_model_v1','advanced_training_v1','auto_training_v1','auto_sequence_v1','attention_backend_v1','adapter_regularization_v1'], 'max_seq_length':3072}})
+    response=retry_post('/api/v1/worker/heartbeat', {'name': NAME, 'details': {'gpus': cards, 'backend': backend, 'training_supported': bool(cards), 'capabilities':['inference_tasks_v1','dynamic_model_v1','advanced_training_v1','auto_training_v1','auto_sequence_v1','attention_backend_v1','adapter_regularization_v1','pause_training_v1'], 'max_seq_length':3072}})
     cleanup_attempts(response.get('cleanup_attempts', []))
     cleanup_tasks(response.get('cleanup_tasks', []))
     return cards
@@ -306,6 +306,7 @@ def execute(job):
     next_artifact_scan = time.monotonic() + 5
     uploaded = set()
     cancelling = False
+    paused = False
     batch_supported = True
     try:
         def flush_lines():
@@ -341,10 +342,14 @@ def execute(job):
             if time.monotonic() >= next_heartbeat:
                 heartbeat()
                 next_heartbeat = time.monotonic() + 25
-            state = report(attempt, lease, 'status')['state']
+            status = report(attempt, lease, 'status', paused=paused)
+            state = status['state']
             if state not in ('preparing', 'running', 'cancelling'):
                 raise RuntimeError(f'Job lease is no longer active ({state})')
             if state == 'cancelling':
+                if paused:
+                    os.killpg(process.pid, signal.SIGCONT)
+                    paused = False
                 cancelling = True
                 try:
                     os.killpg(process.pid, signal.SIGTERM)
@@ -356,6 +361,14 @@ def execute(job):
                     os.killpg(process.pid, signal.SIGKILL)
                     process.wait()
                 break
+            desired_pause = bool(status.get('pause_requested'))
+            if desired_pause != paused and process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGSTOP if desired_pause else signal.SIGCONT)
+                    paused = desired_pause
+                    report(attempt, lease, 'status', paused=paused)
+                except ProcessLookupError:
+                    pass
             flush_lines()
             if time.monotonic() >= next_artifact_scan:
                 upload_artifacts(attempt, lease, job_dir, uploaded=uploaded)
@@ -381,6 +394,8 @@ def execute(job):
         if process.poll() == 0 and (job_dir / 'output' / 'manifest.json').is_file():
             save_active(attempt, lease, 'completed')
         if process.poll() is None:
+            if paused:
+                os.killpg(process.pid, signal.SIGCONT)
             os.killpg(process.pid, signal.SIGTERM)
             try:
                 process.wait(timeout=15)

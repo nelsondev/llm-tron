@@ -58,6 +58,27 @@ class WorkerResilienceTest(unittest.TestCase):
         kill.assert_not_called()
         self.assertFalse(self.runner.ACTIVE.exists())
 
+    def test_paused_training_is_resumed_before_cancellation(self):
+        import signal
+        root = Path(self.tmp.name)
+        (root/'train.py').write_text('import time\nprint("started", flush=True)\ntime.sleep(30)\n')
+        statuses=[]
+        def post(path, payload):
+            if path.endswith('/status'):
+                statuses.append(payload.get('paused'))
+                return {'state': 'cancelling' if payload.get('paused') else 'running', 'pause_requested': True}
+            return {'ok':True}
+        job = {'attempt_id':1,'lease':'lease','run':{'base_model':'example/model'},'dataset':[]}
+        original_killpg=self.runner.os.killpg
+        signals=[]
+        def killpg(pid,sig):
+            signals.append(sig)
+            return original_killpg(pid,sig)
+        with patch.object(self.runner, 'WORKER_DIR', root), patch.object(self.runner, 'post', side_effect=post), patch.object(self.runner, 'heartbeat'), patch.object(self.runner, 'upload_artifacts'), patch.object(self.runner.os, 'killpg', side_effect=killpg):
+            self.runner.execute(job)
+        self.assertIn(True,statuses)
+        self.assertEqual(signals[:3], [signal.SIGSTOP, signal.SIGCONT, signal.SIGTERM])
+
     def test_training_logs_are_batched_and_replayed_safely(self):
         root = Path(self.tmp.name)
         (root/'train.py').write_text('for i in range(250): print(f"step-{i}", flush=True)\n')

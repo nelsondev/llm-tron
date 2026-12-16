@@ -23,6 +23,51 @@ class OptimizationTest(unittest.TestCase):
     def tearDown(self):
         self.context.__exit__(None,None,None); self.temp.cleanup()
 
+    def test_pause_study_holds_queued_trial_and_resumes(self):
+        db=self.db
+        sid=optimization.create(db,1,1,'pause',self.data)
+        optimization.start(db,1,sid)
+        optimization.schedule(db)
+        trial=optimization.details(db,1,sid)['trials'][0]
+        optimization.set_pause(db,1,sid,True)
+        self.assertEqual(optimization.details(db,1,sid)['study']['state'],'paused')
+        self.assertEqual(db.execute('SELECT pause_requested FROM runs WHERE id=?',(trial['id'],)).fetchone()[0],1)
+        db.commit()
+        self.assertIsNone(jobs.claim_next(db,['advanced_training_v1']))
+        db.commit()
+        optimization.set_pause(db,1,sid,False)
+        db.commit()
+        self.assertIsNotNone(jobs.claim_next(db,['advanced_training_v1']))
+
+    def test_global_queue_hold_blocks_both_kinds_of_claim(self):
+        from llmtron import tasks
+        db=self.db
+        tasks.install(db)
+        jobs.queue_run(db,1,1)
+        db.execute("INSERT INTO worker_tasks(kind,payload) VALUES ('model_check','{}')")
+        jobs.set_queue_paused(db,True)
+        db.commit()
+        self.assertIsNone(jobs.claim_next(db,['advanced_training_v1']))
+        db.commit()
+        self.assertIsNone(tasks.claim(db))
+        db.commit()
+        jobs.set_queue_paused(db,False)
+        db.commit()
+        self.assertIsNotNone(tasks.claim(db))
+
+    def test_live_pause_requires_capable_worker(self):
+        db=self.db
+        jobs.queue_run(db,1,1); db.commit()
+        job=jobs.claim_next(db,['advanced_training_v1']); db.commit()
+        jobs.update_attempt(db,job['attempt_id'],job['lease'],'running')
+        with self.assertRaisesRegex(jobs.JobConflict,'worker must be updated'):
+            jobs.set_pause(db,1,1,True)
+        db.execute("INSERT OR REPLACE INTO worker_status(id,name,details,last_seen) VALUES (1,'test',?,CURRENT_TIMESTAMP)",(canonical({'capabilities':['pause_training_v1']}),))
+        jobs.set_pause(db,1,1,True)
+        self.assertEqual(db.execute('SELECT pause_requested FROM runs WHERE id=1').fetchone()[0],1)
+        jobs.set_pause(db,1,1,False)
+        self.assertEqual(db.execute('SELECT pause_requested FROM runs WHERE id=1').fetchone()[0],0)
+
     def test_sampler_persists_and_defaults_to_tpe(self):
         db=self.db
         default=optimization.create(db,1,1,'default',self.data)

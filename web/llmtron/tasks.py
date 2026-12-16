@@ -31,6 +31,8 @@ def claim(db):
     db.execute("UPDATE worker_tasks SET state='interrupted', error='Worker lease expired', updated_at=CURRENT_TIMESTAMP WHERE state IN ('running','cancelling') AND updated_at < datetime('now','-5 minutes')")
     if db.execute("SELECT 1 FROM worker_tasks WHERE state IN ('running','cancelling')").fetchone() or db.execute("SELECT 1 FROM job_attempts WHERE state IN ('preparing','running','cancelling')").fetchone():
         return None
+    from . import jobs
+    if jobs.queue_paused(db): return None
     row = db.execute("SELECT * FROM worker_tasks WHERE state='queued' AND deleted_at IS NULL ORDER BY id LIMIT 1").fetchone()
     if row is None:
         return None

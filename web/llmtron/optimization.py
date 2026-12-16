@@ -30,6 +30,7 @@ def install(db):
     if 'exploration_rate' not in columns: db.execute("ALTER TABLE optimization_studies ADD COLUMN exploration_rate REAL NOT NULL DEFAULT 0")
     if 'time_limit_seconds' not in columns: db.execute('ALTER TABLE optimization_studies ADD COLUMN time_limit_seconds INTEGER')
     if 'started_at' not in columns: db.execute('ALTER TABLE optimization_studies ADD COLUMN started_at TEXT')
+    if 'paused_at' not in columns: db.execute('ALTER TABLE optimization_studies ADD COLUMN paused_at TEXT')
     if 'completion_reason' not in columns: db.execute('ALTER TABLE optimization_studies ADD COLUMN completion_reason TEXT')
 
 
@@ -165,9 +166,22 @@ def start(db, project_id, study_id):
     db.execute("UPDATE optimization_studies SET state='running',started_at=CURRENT_TIMESTAMP WHERE id=?", (study_id,))
 
 
+def set_pause(db, project_id, study_id, pause):
+    group = details(db, project_id, study_id)
+    expected = 'running' if pause else 'paused'
+    if group['study']['state'] != expected: raise ValueError('Study cannot change pause state')
+    for trial in group['trials']:
+        if trial['status'] in ('queued', 'preparing', 'running') and bool(trial['pause_requested']) != pause:
+            jobs.set_pause(db, project_id, trial['id'], pause, from_study=True)
+    if pause:
+        db.execute("UPDATE optimization_studies SET state='paused',paused_at=CURRENT_TIMESTAMP WHERE id=?", (study_id,))
+    else:
+        db.execute("UPDATE optimization_studies SET state='running', started_at=datetime(started_at, '+' || MAX(0, CAST((julianday(COALESCE((SELECT value FROM app_settings WHERE key='queue_paused_at'), CURRENT_TIMESTAMP))-julianday(paused_at))*86400 AS INTEGER)) || ' seconds'), paused_at=NULL WHERE id=?", (study_id,))
+
+
 def cancel(db, project_id, study_id):
     group = details(db, project_id, study_id)
-    if group['study']['state'] not in ('draft', 'running'): raise ValueError('Study is not active')
+    if group['study']['state'] not in ('draft', 'running', 'paused'): raise ValueError('Study is not active')
     db.execute("UPDATE optimization_studies SET state='cancelled' WHERE id=?", (study_id,))
     for trial in group['trials']:
         if trial['status'] in ('queued', 'preparing', 'running'):
@@ -199,7 +213,7 @@ def sample_parameters(sampler_name, space, observations, seed, exploration_rate=
 def schedule(db):
     """Called only while the job-claim transaction holds the SQLite write lock."""
     install(db)
-    if db.execute("SELECT 1 FROM runs WHERE status='queued' LIMIT 1").fetchone(): return
+    if db.execute("SELECT 1 FROM runs WHERE status='queued' AND pause_requested=0 LIMIT 1").fetchone(): return
     studies=db.execute("SELECT * FROM optimization_studies WHERE state='running' AND deleted_at IS NULL ORDER BY id").fetchall()
     db_name=db.execute('PRAGMA database_list').fetchone()['file']
     active_ids={study['id'] for study in studies}
