@@ -1,6 +1,6 @@
 import { reactive, watch } from 'vue'
 const KEY='llmtron.workspace.views.v1'
-const defaults={examples:'list',versions:'grid',runs:'list',evaluations:'list',projects:'grid',models:'list'}
+const defaults={examples:'grid',versions:'grid',runs:'grid',evaluations:'grid',projects:'grid',models:'grid'}
 export function createViewPreferences(storage) {
   let saved={}
   try { saved=JSON.parse(storage?.getItem(KEY) || '{}') || {} } catch { /* ignore corrupt or unavailable storage */ }
