@@ -1,5 +1,8 @@
 """Select the locally available PyTorch GPU backend without a vendor CLI."""
 import os
+import subprocess
+import tempfile
+from pathlib import Path
 import torch
 
 
@@ -14,6 +17,8 @@ def device_name():
         available.append(('xpu', 'xpu'))
     for backend, device in available:
         if requested in ('auto', backend):
+            if backend == 'cuda':
+                prepare_cuda_linker()
             return device
     raise RuntimeError(f'No compatible GPU found for LLM_TRON_DEVICE={requested}; check the runtime, driver and device access')
 
@@ -49,3 +54,25 @@ def model_dtype(config, device):
     if not api or not getattr(api, 'is_bf16_supported', lambda: False)():
         raise RuntimeError('Gemma 3 requires a GPU and PyTorch backend with bfloat16 support')
     return torch.bfloat16
+
+
+def prepare_cuda_linker():
+    """Provide the unversioned driver link Triton needs, including on WSL."""
+    try:
+        output = subprocess.run(['/sbin/ldconfig', '-p'], capture_output=True, text=True, check=True).stdout
+        candidates = [line.rsplit(' => ', 1)[-1].strip() for line in output.splitlines() if line.strip().startswith('libcuda.so.1 ') and ' => ' in line]
+        library = next((path for path in candidates if Path(path).is_file()), None)
+        if not library:
+            return
+        directory = Path(tempfile.gettempdir()) / f'llm-tron-cuda-{os.getuid()}'
+        directory.mkdir(mode=0o700, exist_ok=True)
+        link = directory / 'libcuda.so'
+        if not link.is_symlink() or os.readlink(link) != library:
+            link.unlink(missing_ok=True)
+            link.symlink_to(library)
+        paths = os.environ.get('LIBRARY_PATH', '').split(os.pathsep)
+        if str(directory) not in paths:
+            os.environ['LIBRARY_PATH'] = os.pathsep.join([str(directory), *filter(None, paths)])
+    except (OSError, subprocess.SubprocessError):
+        # PyTorch can still find the driver through the system linker paths.
+        return
