@@ -76,12 +76,12 @@ jobs:
         env:
           IMAGE: ${{ steps.names.outputs.web }}
           SOURCE: ${{ github.server_url }}/${{ github.repository }}
-        run: docker build --label "org.opencontainers.image.source=$SOURCE" --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" -f web/Dockerfile -t "$IMAGE" .
+        run: docker build --build-arg NODE_BASE=mirror.gcr.io/library/node:22-alpine --build-arg PYTHON_BASE=mirror.gcr.io/library/python:3.13-slim --label "org.opencontainers.image.source=$SOURCE" --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" -f web/Dockerfile -t "$IMAGE" .
       - name: Build NVIDIA worker image
         env:
           IMAGE: ${{ steps.names.outputs.worker }}
           SOURCE: ${{ github.server_url }}/${{ github.repository }}
-        run: docker build --label "org.opencontainers.image.source=$SOURCE" --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" -f worker/nvidia/Dockerfile.trainer -t "$IMAGE" worker/nvidia
+        run: docker build --build-arg PYTORCH_BASE=mirror.gcr.io/pytorch/pytorch:2.5.1-cuda12.4-cudnn9-runtime --label "org.opencontainers.image.source=$SOURCE" --label "org.opencontainers.image.revision=$(git rev-parse HEAD)" -f worker/nvidia/Dockerfile.trainer -t "$IMAGE" worker/nvidia
       - name: Publish images to GitHub Container Registry
         env:
           WEB_IMAGE: ${{ steps.names.outputs.web }}
