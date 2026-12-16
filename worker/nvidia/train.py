@@ -110,7 +110,7 @@ def train(job_path, output_dir):
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         optimizer.step()
-        print(json.dumps({'step': step, 'loss': round(loss.item(), 5), 'gpu_peak_bytes': peak_memory(), 'gpu_memory_metric': 'current' if device == 'mps' else 'peak'}), flush=True)
+        print(json.dumps({'step': step, 'loss': round(loss.item(), 5), 'gpu_peak_bytes': peak_memory(), 'gpu_memory_metric': 'peak'}), flush=True)
         if step % max(1, steps // 2) == 0 or step == steps:
             model.save_pretrained(output / f'checkpoint-{step}', safe_serialization=True)
     model.eval()

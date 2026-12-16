@@ -28,8 +28,6 @@ def detect_gpus(drm_root=Path('/sys/class/drm'), nvidia_available=False, system=
         system = platform.system()
     if machine is None:
         machine = platform.machine()
-    if system == 'Darwin':
-        return {'mps': []} if machine in ('arm64', 'aarch64') else {}
     if system != 'Linux':
         return {}
     found = {}
@@ -114,31 +112,24 @@ def pair_and_start(args, backend, found):
     token_file = config / 'token'
     if token_file.exists():
         raise ValueError(f'{token_file} already exists; existing credentials were not replaced.')
-    if backend == 'mps':
-        worker_root = Path(os.environ.get('LLM_TRON_MAC_WORKER_DIR', str(Path.home() / 'Library/Application Support/LLM-Tron Worker'))).expanduser()
-        plist = Path.home() / 'Library/LaunchAgents/org.llm-tron.worker.plist'
-        if worker_root.exists() or plist.exists():
-            raise ValueError('A native worker installation already exists; it was not changed.')
-    else:
-        if os.geteuid() not in (0, 1000):
-            raise ValueError('The container runs as UID 1000. Run setup as that user or root so its credential can be read.')
-        if not shutil.which('docker'):
-            raise ValueError('Docker is not installed or not on PATH.')
-        endpoint = subprocess.run(['docker', 'context', 'inspect', '--format', '{{.Endpoints.docker.Host}}'], capture_output=True, text=True, check=True).stdout.strip()
-        if not endpoint.startswith(('unix://', 'npipe://')):
-            raise ValueError('The Docker context is remote; setup must run on the Docker host.')
+    if os.geteuid() not in (0, 1000):
+        raise ValueError('The container runs as UID 1000. Run setup as that user or root so its credential can be read.')
+    if not shutil.which('docker'):
+        raise ValueError('Docker is not installed or not on PATH.')
+    endpoint = subprocess.run(['docker', 'context', 'inspect', '--format', '{{.Endpoints.docker.Host}}'], capture_output=True, text=True, check=True).stdout.strip()
+    if not endpoint.startswith(('unix://', 'npipe://')):
+        raise ValueError('The Docker context is remote; setup must run on the Docker host.')
     new_config = not config.exists()
     new_work = not work.exists()
     config.mkdir(mode=0o700, parents=True, exist_ok=True)
-    if backend != 'mps':
-        work.mkdir(mode=0o700, parents=True, exist_ok=True)
-        if os.geteuid() == 0:
-            if new_config: os.chown(config, 1000, 1000)
-            if new_work: os.chown(work, 1000, 1000)
-        for path in (config, work):
-            st = path.stat()
-            if st.st_uid != 1000 or (st.st_mode & 0o700) != 0o700:
-                raise ValueError(f'{path} must be accessible and owned by UID 1000; existing permissions were not changed.')
+    work.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if os.geteuid() == 0:
+        if new_config: os.chown(config, 1000, 1000)
+        if new_work: os.chown(work, 1000, 1000)
+    for path in (config, work):
+        st = path.stat()
+        if st.st_uid != 1000 or (st.st_mode & 0o700) != 0o700:
+            raise ValueError(f'{path} must be accessible and owned by UID 1000; existing permissions were not changed.')
     if args.ca_file:
         ca = Path(args.ca_file).expanduser().resolve()
         if not ca.is_file(): raise ValueError('The specified CA file does not exist.')
@@ -152,12 +143,11 @@ def pair_and_start(args, backend, found):
         context = ssl.create_default_context()
     env = os.environ.copy()
     env.update(LLM_TRON_URL=url, LLM_TRON_CONFIG_DIR=str(config), LLM_TRON_WORK_DIR=str(work), LLM_TRON_TOKEN_FILE=str(token_file))
-    if args.ca_file: env['LLM_TRON_CA_FILE'] = str(config / 'ca.pem') if backend == 'mps' else '/config/ca.pem'
-    if backend != 'mps':
-        env = configure(backend, found, env)
-        compose = ['docker', 'compose', '-f', str(ROOT / 'deploy' / COMPOSE[backend])]
-        existing = subprocess.run(compose + ['ps', '--all', '--quiet'], env=env, check=True, capture_output=True, text=True).stdout.strip()
-        if existing: raise ValueError('A worker Compose container already exists; it was not changed.')
+    if args.ca_file: env['LLM_TRON_CA_FILE'] = '/config/ca.pem'
+    env = configure(backend, found, env)
+    compose = ['docker', 'compose', '-f', str(ROOT / 'deploy' / COMPOSE[backend])]
+    existing = subprocess.run(compose + ['ps', '--all', '--quiet'], env=env, check=True, capture_output=True, text=True).stdout.strip()
+    if existing: raise ValueError('A worker Compose container already exists; it was not changed.')
     code = getpass.getpass('Paste the pairing code from LLM-Tron: ').strip()
     req = urllib.request.Request(url + '/api/v1/worker/pair', data=json.dumps({'code':code}).encode(), headers={'Content-Type':'application/json'}, method='POST')
     try:
@@ -178,10 +168,8 @@ def pair_and_start(args, backend, found):
     fd = os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, 'w') as f:
         f.write(token + '\n')
-    if backend != 'mps' and os.geteuid() == 0: os.chown(token_file, 1000, 1000)
+    if os.geteuid() == 0: os.chown(token_file, 1000, 1000)
     print('Worker paired. Starting the selected worker; this may take a while on the first run.', flush=True)
-    if backend == 'mps':
-        return subprocess.call(['bash', str(ROOT / 'scripts/install-macos.sh')], env=env)
     return subprocess.call(compose + ['up', '-d', '--no-build' if env.get('LLM_TRON_WORKER_IMAGE') else '--build', '--no-recreate'], env=env)
 
 
@@ -192,8 +180,8 @@ def main():
     parser.add_argument('--ca-file', help='host path to a private CA certificate (for pairing)')
     args = parser.parse_args()
     requested = os.environ.get('LLM_TRON_BACKEND', 'auto').lower()
-    if requested not in ('auto', 'cuda', 'rocm', 'xpu', 'mps'):
-        parser.error('LLM_TRON_BACKEND must be auto, cuda, rocm, xpu or mps')
+    if requested not in ('auto', 'cuda', 'rocm', 'xpu'):
+        parser.error('LLM_TRON_BACKEND must be auto, cuda, rocm or xpu')
     try:
         found = detect_gpus(nvidia_available=nvidia_present())
         backend = choose_backend(found, requested)
@@ -203,12 +191,6 @@ def main():
             return 0
         if args.command == 'pair':
             return pair_and_start(args, backend, found)
-        if backend == 'mps':
-            if args.command == 'config':
-                print('Apple Silicon uses the native installer: bash scripts/install-macos.sh')
-                return 0
-            print('Starting the native Apple Silicon installer.', flush=True)
-            return subprocess.call(['bash', str(ROOT / 'scripts/install-macos.sh')])
         if not shutil.which('docker'):
             raise ValueError('Docker is not installed or not on PATH.')
         endpoint = subprocess.run(['docker', 'context', 'inspect', '--format', '{{.Endpoints.docker.Host}}'], capture_output=True, text=True, check=True).stdout.strip()

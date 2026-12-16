@@ -39,4 +39,4 @@ Existing workers configured with `LLM_TRON_TOKEN_FILE` continue to use their cur
 
 ## Other hardware
 
-The published worker image targets NVIDIA/CUDA. AMD ROCm, supported Intel XPU devices, and native Apple Silicon MPS have experimental configurations that require hardware validation; no prebuilt worker images for those paths are currently published. GPU drivers and device access must be configured on the host. Detection alone does not establish model, driver, or training compatibility. See the [implementation guide](LLM_UNDERSTANDING.md) for current support and limitations.
+The published worker image targets NVIDIA/CUDA. AMD ROCm and Intel XPU have experimental Docker configurations that require hardware validation; no prebuilt worker images for those paths are currently published. Native macOS workers are not supported. GPU drivers and device access must be configured on the host. Detection alone does not establish model, driver, or training compatibility. See the [implementation guide](LLM_UNDERSTANDING.md) for current support and limitations.
