@@ -2,6 +2,7 @@ export function formatWorkerEvent(message) {
   try {
     const e=JSON.parse(message)
     if(!e || typeof e!=='object') return String(message)
+    if(e.event==='gpu_memory_limit') return `CUDA allocator limit · ${Math.round(e.fraction*100)}% of GPU memory`
     if(e.event==='batch_size_reduced') return `microbatch reduced to ${e.batch_size} · retry step ${e.step}`
     if(e.event==='early_stopping') return `early stop · step ${e.step} · best ${e.best_step}`
     if(e.event==='checkpoint') return `checkpoint ${e.step} · validation loss ${e.validation_loss} · best step ${e.best_step}`

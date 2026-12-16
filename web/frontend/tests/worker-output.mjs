@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import { formatWorkerEvent, workerOutput, workerTerminalStats } from '../src/worker-output.js'
 assert.equal(formatWorkerEvent('{"step":2,"loss":0.5}'),'step 2 · loss 0.5')
 assert.equal(formatWorkerEvent('worker output'),'worker output')
+assert.equal(formatWorkerEvent('{"event":"gpu_memory_limit","fraction":0.75}'),'CUDA allocator limit · 75% of GPU memory')
 assert.equal(formatWorkerEvent('{"event":"batch_size_reduced","step":4,"batch_size":1}'),'microbatch reduced to 1 · retry step 4')
 assert.equal(formatWorkerEvent('{"event":"early_stopping","step":9,"best_step":6}'),'early stop · step 9 · best 6')
 assert.equal(formatWorkerEvent('{"step":1,"loss":0.5,"gpu_peak_bytes":1048576,"gpu_reserved_peak_bytes":2097152,"gpu_device_used_bytes":3145728}'),'step 1 · loss 0.5 · peak tensors 1 MiB · peak reserved 2 MiB · runtime used 3 MiB')

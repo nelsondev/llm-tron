@@ -1,5 +1,6 @@
 """Select the locally available PyTorch GPU backend without a vendor CLI."""
 import os
+import math
 import subprocess
 import tempfile
 from pathlib import Path
@@ -127,3 +128,18 @@ def release_unused_cache(device, step):
     except (AttributeError, RuntimeError):
         pass
     return False
+
+
+def configure_auto_cuda_memory_limit(device, enabled):
+    """Bound PyTorch's CUDA caching allocator for automatic batch recovery."""
+    if not enabled or device != 'cuda' or torch.version.hip:
+        return None
+    raw = os.environ.get('LLM_TRON_CUDA_MEMORY_FRACTION', '1.0')
+    try:
+        fraction = float(raw)
+    except (ValueError, TypeError):
+        raise ValueError('LLM_TRON_CUDA_MEMORY_FRACTION must be between 0.1 and 1.0') from None
+    if not math.isfinite(fraction) or not .1 <= fraction <= 1.0:
+        raise ValueError('LLM_TRON_CUDA_MEMORY_FRACTION must be between 0.1 and 1.0')
+    torch.cuda.set_per_process_memory_fraction(fraction)
+    return fraction

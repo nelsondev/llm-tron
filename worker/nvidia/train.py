@@ -61,7 +61,7 @@ def encode_examples(tokenizer, rows, system_prompt, max_tokens):
 
 def train(job_path, output_dir):
     import torch
-    from device import device_name, peak_memory, model_dtype, memory_metrics, release_unused_cache
+    from device import device_name, peak_memory, model_dtype, memory_metrics, release_unused_cache, configure_auto_cuda_memory_limit
     from peft import LoraConfig, get_peft_model
     from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer, set_seed
 
@@ -76,6 +76,10 @@ def train(job_path, output_dir):
     if not isinstance(system_prompt, str) or len(system_prompt) > 50000 or type(max_tokens) is not int or max_tokens not in ALLOWED_LENGTHS:
         raise ValueError('Invalid system prompt or sequence length')
     device = device_name()
+    fraction=configure_auto_cuda_memory_limit(device, settings.get('settings_version') == 2 and settings.get('auto_batch_size') is True)
+    if fraction is not None:
+        job['cuda_allocator_fraction']=fraction
+        print(json.dumps({'event':'gpu_memory_limit','fraction':fraction}),flush=True)
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=False)
     set_seed(seed)
@@ -162,6 +166,8 @@ def write_manifest(output, job, settings, validation_loss, **extra):
                 'transformers':importlib.metadata.version('transformers'), 'peft':importlib.metadata.version('peft')}
     if settings.get('settings_version') == 2:
         manifest['training_settings'] = dict(settings)
+    if job.get('cuda_allocator_fraction') is not None:
+        manifest['cuda_allocator_fraction'] = job['cuda_allocator_fraction']
     manifest.update(extra)
     tmp=output/'manifest.json.tmp'
     tmp.write_text(json.dumps(manifest, indent=2))

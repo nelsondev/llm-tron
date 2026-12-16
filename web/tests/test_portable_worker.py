@@ -38,6 +38,23 @@ class PortableTests(unittest.TestCase):
             self.assertEqual(cards[0]['memory_system_used_mib'],7800)
             self.assertEqual(cards[0]['memory_system_total_mib'],8192)
 
+    def test_automatic_cuda_allocator_limit_is_bounded_and_configurable(self):
+        calls=[]
+        cuda=types.SimpleNamespace(set_per_process_memory_fraction=lambda value:calls.append(value))
+        torch=types.SimpleNamespace(cuda=cuda,version=types.SimpleNamespace(hip=None))
+        with patch.dict(sys.modules,{'torch':torch}),patch.dict(os.environ,{},clear=True):
+            spec=importlib.util.spec_from_file_location('memory_limit_device',Path(__file__).resolve().parents[2]/'worker/nvidia/device.py')
+            module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
+            self.assertIsNone(module.configure_auto_cuda_memory_limit('cuda',False))
+            self.assertIsNone(module.configure_auto_cuda_memory_limit('xpu',True))
+            self.assertEqual(module.configure_auto_cuda_memory_limit('cuda',True),1.0)
+            with patch.dict(os.environ,{'LLM_TRON_CUDA_MEMORY_FRACTION':'0.6'}):
+                self.assertEqual(module.configure_auto_cuda_memory_limit('cuda',True),.6)
+            for invalid in ('nan','0','1.1','invalid'):
+                with patch.dict(os.environ,{'LLM_TRON_CUDA_MEMORY_FRACTION':invalid}),self.assertRaises(ValueError):
+                    module.configure_auto_cuda_memory_limit('cuda',True)
+            self.assertEqual(calls,[1.0,.6])
+
     def test_intel_backend_and_selection(self):
         cuda=types.SimpleNamespace(is_available=lambda: False)
         xpu=types.SimpleNamespace(is_available=lambda: True,device_count=lambda:1,mem_get_info=lambda i:(6*1048576,8*1048576),get_device_name=lambda i:'Intel GPU',max_memory_allocated=lambda:42)
