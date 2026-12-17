@@ -637,3 +637,18 @@ input[type=checkbox], input[type=radio], input[type=range] { accent-color:var(--
 .worker-console__queue:disabled { opacity:.45; cursor:wait; }
 .pagination-controls { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:.75rem; padding:1rem 0; color:#aaa3b3; font-size:.75rem; }
 .import-check { padding:.8rem; border:1px solid #3b5363; border-radius:.55rem; background:#1b2934; color:#c4deec; font-size:.75rem; line-height:1.5; }
+
+.review-feed { display:grid; gap:1rem; }
+.review-feed__top { display:flex; justify-content:space-between; align-items:start; gap:1rem; }
+.review-feed__filter { min-width:180px; max-width:240px; flex:0 0 auto; }
+.review-card { min-width:0; border:1px solid var(--ui-rule); border-radius:.8rem; background:#171820; padding:1rem; touch-action:pan-y; }
+.review-card__heading { display:flex; align-items:center; justify-content:space-between; gap:.75rem; }
+.review-card__status { color:#9ccfe9; font-size:.7rem; font-weight:600; }
+.review-card__fields { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:.8rem; margin-top:1rem; }
+.review-card__value { max-height:23rem; overflow:auto; margin-top:.5rem; border:1px solid #3c3947; border-radius:.55rem; background:#111018; padding:.8rem; color:#c6bfcd; font-size:.8rem; overflow-wrap:anywhere; }
+.review-card__value--output { border-color:#31505d; color:#b6dded; }
+.review-card__hint { margin-top:.8rem; color:#928b9d; font-size:.7rem; }
+.review-feed__empty { min-height:12rem; display:flex; flex-direction:column; align-items:center; justify-content:center; border:1px dashed var(--ui-rule); border-radius:.8rem; padding:1rem; text-align:center; color:#aaa3b3; font-size:.8rem; }
+.review-feed__meta { display:flex; flex-wrap:wrap; justify-content:space-between; gap:.5rem; color:#9992a2; font-size:.7rem; }
+.review-action--reject { display:inline-flex; align-items:center; justify-content:center; gap:.4rem; color:#f0b6b0; }
+@media (max-width:640px) { .review-feed__top { flex-direction:column; } .review-feed__filter { max-width:none; width:100%; } .review-card__fields { grid-template-columns:1fr; } .review-card__value { max-height:12rem; } .review-feed__keyboard { display:none; } }

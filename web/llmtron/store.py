@@ -37,6 +37,10 @@ def database(path):
         CREATE TABLE IF NOT EXISTS runs (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id), version_id INTEGER NOT NULL REFERENCES versions(id), name TEXT NOT NULL, base_model TEXT NOT NULL, config TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
     ''')
     db.execute('CREATE INDEX IF NOT EXISTS examples_project_order ON examples(project_id,id)')
+    db.execute('CREATE INDEX IF NOT EXISTS examples_import_order ON examples(project_id,import_id,id)')
+    db.execute('CREATE TABLE IF NOT EXISTS example_counter (id INTEGER PRIMARY KEY CHECK(id=1), value INTEGER NOT NULL)')
+    if not db.execute('SELECT 1 FROM example_counter WHERE id=1').fetchone():
+        db.execute('INSERT OR IGNORE INTO example_counter(id,value) SELECT 1,MAX(COALESCE((SELECT MAX(id) FROM examples),0),COALESCE((SELECT MAX(example_id) FROM version_examples),0))')
     db.execute('CREATE INDEX IF NOT EXISTS versions_project_order ON versions(project_id,id)')
     if 'icon' not in {r['name'] for r in db.execute('PRAGMA table_info(projects)')}:
         db.execute("ALTER TABLE projects ADD COLUMN icon TEXT NOT NULL DEFAULT 'cube'")
@@ -48,6 +52,12 @@ def database(path):
         db.execute('ALTER TABLE runs ADD COLUMN deleted_at TEXT')
     if 'deleted_at' not in {r['name'] for r in db.execute('PRAGMA table_info(versions)')}:
         db.execute('ALTER TABLE versions ADD COLUMN deleted_at TEXT')
+    example_columns={r['name'] for r in db.execute('PRAGMA table_info(examples)')}
+    if 'human_verdict' not in example_columns:
+        db.execute("ALTER TABLE examples ADD COLUMN human_verdict TEXT NOT NULL DEFAULT ''")
+    if 'human_reviewed_at' not in example_columns:
+        db.execute('ALTER TABLE examples ADD COLUMN human_reviewed_at TEXT')
+    db.execute('CREATE INDEX IF NOT EXISTS examples_review_order ON examples(project_id,human_verdict,id)')
     try:
         yield db
         db.commit()
@@ -63,6 +73,12 @@ def require_project(db, project_id):
     if row is None:
         raise LookupError('Project not found')
     return row
+
+
+def next_example_id(db):
+    """Keep working example IDs distinct from historical snapshot IDs."""
+    db.execute('UPDATE example_counter SET value=MAX(value,(SELECT COALESCE(MAX(id),0) FROM examples))+1 WHERE id=1')
+    return db.execute('SELECT value FROM example_counter WHERE id=1').fetchone()[0]
 
 
 PROJECT_ICONS = frozenset({'cube', 'beaker', 'book-open', 'code-bracket', 'command-line', 'cpu-chip', 'document-text', 'globe-alt', 'light-bulb', 'sparkles', 'academic-cap', 'chat-bubble-left-right', 'circle-stack', 'heart', 'musical-note', 'paint-brush', 'rocket-launch', 'wrench-screwdriver'})
@@ -184,7 +200,7 @@ def import_examples(db, project_id, data):
         return result
     cur=db.execute('INSERT INTO imports (project_id,filename,content,sha256) VALUES (?,?,?,?)',(project_id,filename,content,result['sha256']))
     for row,split,item in accepted:
-        example=db.execute('INSERT INTO examples (project_id,import_id,input,output,label_origin,review_state,group_key) VALUES (?,?,?,?,?,?,?)',(project_id,cur.lastrowid,*row))
+        example=db.execute('INSERT INTO examples (id,project_id,import_id,input,output,label_origin,review_state,group_key) VALUES (?,?,?,?,?,?,?,?)',(next_example_id(db),project_id,cur.lastrowid,*row))
         if split or source_signature(item):
             provenance=item.get('provenance')
             source_id=item.get('id') or item.get('source_id') or (provenance.get('id') if isinstance(provenance,dict) else None) or example.lastrowid
@@ -203,9 +219,9 @@ def create_version(db, project_id, data):
         raise ValueError('Version name must be between 1 and 120 characters')
     if not isinstance(seed, (str, int)) or len(str(seed)) > 100:
         raise ValueError('Seed must be a short string or number')
-    rows = [dict(row) for row in db.execute('SELECT e.*,s.original_split FROM examples e LEFT JOIN example_sources s ON s.example_id=e.id WHERE e.project_id=? ORDER BY e.id', (project_id,))]
+    rows = [dict(row) for row in db.execute("SELECT e.*,s.original_split FROM examples e LEFT JOIN example_sources s ON s.example_id=e.id WHERE e.project_id=? AND e.human_verdict!='rejected' ORDER BY e.id", (project_id,))]
     if len(rows) < 3:
-        raise ValueError('Add at least three examples before creating a version')
+        raise ValueError('At least three eligible examples are needed; rejected examples are excluded')
     # Group explicit groups and exact duplicate inputs together, including transitive overlaps.
     parent = list(range(len(rows)))
     def find(i):
@@ -265,8 +281,10 @@ def create_preserved_version(db, project_id, data):
     name = data.get('name')
     if not isinstance(name, str) or not 1 <= len(name.strip()) <= 120:
         raise ValueError('Version name must be between 1 and 120 characters')
-    all_rows = [dict(row) for row in db.execute('SELECT e.*,s.original_split FROM examples e LEFT JOIN example_sources s ON s.example_id=e.id WHERE e.project_id=? ORDER BY e.id', (project_id,))]
-    if not all_rows or any(row['original_split'] not in ('train', 'valid') for row in all_rows):
+    all_rows = [dict(row) for row in db.execute("SELECT e.*,s.original_split FROM examples e LEFT JOIN example_sources s ON s.example_id=e.id WHERE e.project_id=? AND e.human_verdict!='rejected' ORDER BY e.id", (project_id,))]
+    if not all_rows:
+        raise ValueError('No eligible examples are available; rejected examples are excluded')
+    if any(row['original_split'] not in ('train', 'valid') for row in all_rows):
         raise ValueError('Unassigned examples must be reviewed before they can enter this frozen dataset')
     context = db.execute('SELECT output_schema,split_policy FROM project_context WHERE project_id=?', (project_id,)).fetchone()
     schema = json.loads(context['output_schema'])

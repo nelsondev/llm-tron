@@ -14,7 +14,7 @@ from urllib.parse import urlparse, parse_qs
 from urllib.error import URLError
 
 from .training_options import advanced_options
-from .store import database, require_project, project_data, project_icon, example_data, import_examples, create_version, canonical
+from .store import database, require_project, project_data, project_icon, example_data, import_examples, create_version, canonical, next_example_id
 from . import jobs, tasks, optimization, worker_auth, activity_progress, storage_cleanup
 from .model_search import search_models
 from .export_dataset import export_version
@@ -25,6 +25,32 @@ STATIC = Path(os.environ.get('LLM_TRON_STATIC_DIR', ROOT / 'static'))
 MAX_BODY = 8 * 1024 * 1024
 MAX_ARTIFACT = 16 * 1024 * 1024
 MAX_ARTIFACT_BODY = 24 * 1024 * 1024
+
+
+def cleanup_selection(db, project_id, data):
+    scope=data.get('scope'); search=data.get('search',''); import_id=data.get('import_id')
+    if scope not in ('all','import','search') or not isinstance(search,str) or len(search)>200:
+        raise ValueError('Choose a valid cleanup scope and search')
+    search=search.strip()
+    if scope=='search' and not search: raise ValueError('Enter text to search')
+    if scope=='import' and (type(import_id) is not int or not db.execute('SELECT 1 FROM imports WHERE id=? AND project_id=?',(import_id,project_id)).fetchone()):
+        raise ValueError('Choose an import from this project')
+    if scope!='import' and import_id is not None: raise ValueError('Unexpected import')
+    if scope=='all' and search: raise ValueError('Search is not allowed when removing all examples')
+    db.create_function('casefold',1,lambda value: str(value or '').casefold(),deterministic=True)
+    where='e.project_id=?'; params=[project_id]
+    if scope=='import': where+=' AND e.import_id=?'; params.append(import_id)
+    if search:
+        where+=" AND (instr(casefold(e.input),casefold(?))>0 OR instr(casefold(e.output),casefold(?))>0 OR instr(CAST(e.id AS TEXT),?)>0 OR instr(casefold(COALESCE(s.source_id,'')),casefold(?))>0)"
+        params.extend([search]*4)
+    selection='SELECT e.id FROM examples e LEFT JOIN example_sources s ON s.example_id=e.id WHERE '+where
+    hasher=hashlib.sha256(); count=0; samples=[]
+    for row in db.execute('SELECT e.id,e.import_id,e.input,e.output,e.label_origin,e.review_state,e.group_key,e.human_verdict,e.human_reviewed_at,s.source_id,s.original_split,s.source_record FROM examples e LEFT JOIN example_sources s ON s.example_id=e.id WHERE '+where+' ORDER BY e.id',params):
+        hasher.update(canonical(list(row)).encode('utf-8')); hasher.update(b'\n'); count+=1
+        if len(samples)<5: samples.append({'id':row['id'],'input':row['input'][:240],'output':row['output'][:240]})
+    versions=[r[0] for r in db.execute('SELECT DISTINCT v.id FROM version_examples ve JOIN versions v ON v.id=ve.version_id WHERE v.project_id=? AND ve.example_id IN ('+selection+') ORDER BY v.id',[project_id,*params])]
+    hasher.update(canonical(versions).encode('utf-8'))
+    return {'count':count,'examples':samples,'snapshots':len(versions),'token':hasher.hexdigest()},selection,params
 
 
 def pagination(query):
@@ -760,6 +786,54 @@ def handler_for(db_path):
                         timing={'seconds_per_attempt':statistics.median(rates)*int(planned_steps),
                                 'attempts':len(rates),'completed':len(rates),'source':'step_rate'}
                     return self.send_json(200,{'seconds_per_step':statistics.median(rates) if rates else None,'samples':len(rates),'matched_settings':comparable,'suggestion':best,'study_timing':timing})
+                review_match=re.fullmatch(r'/api/v1/projects/(\d+)/examples/review(?:/(\d+))?',path)
+                if review_match:
+                    pid=int(review_match.group(1)); eid=review_match.group(2); require_project(db,pid)
+                    if method=='GET' and not eid:
+                        query=parse_qs(parsed.query); category=query.get('filter',['pending'])[0]; after=query.get('after',['0'])[0]
+                        if category not in ('pending','approved','rejected','all') or not after.isdigit() or len(after)>18: raise ValueError('Invalid review filter')
+                        where='project_id=? AND id>?';params=[pid,int(after)]
+                        if category!='all': where+=' AND human_verdict=?';params.append('' if category=='pending' else category)
+                        rows=[dict(r) for r in db.execute('SELECT id,input,output,label_origin,review_state,group_key,human_verdict,human_reviewed_at FROM examples WHERE '+where+' ORDER BY id LIMIT 20',params)]
+                        counts={'pending':0,'approved':0,'rejected':0}
+                        for row in db.execute('SELECT human_verdict,count(*) AS count FROM examples WHERE project_id=? GROUP BY human_verdict',(pid,)):
+                            key=row['human_verdict'] or 'pending'
+                            if key in counts: counts[key]=row['count']
+                        return self.send_json(200,{'examples':rows,'counts':counts})
+                    if method=='PUT' and eid:
+                        data=self.read_json();verdict=data.get('verdict');expected=data.get('expected')
+                        if verdict not in ('','approved','rejected') or not isinstance(expected,dict) or any(not isinstance(expected.get(k),str) for k in ('input','output','label_origin','group_key','human_verdict','review_state')) or (expected.get('human_reviewed_at') is not None and not isinstance(expected.get('human_reviewed_at'),str)):
+                            raise ValueError('Invalid review decision')
+                        reset_state=data.get('restore_review_state','unreviewed')
+                        if reset_state not in ('unreviewed','reviewed','needs-review'): raise ValueError('Invalid review state')
+                        state='reviewed' if verdict=='approved' else 'needs-review' if verdict=='rejected' else reset_state
+                        db.commit();db.execute('BEGIN IMMEDIATE')
+                        cur=db.execute("""UPDATE examples SET human_verdict=?,human_reviewed_at=CASE WHEN ?='' THEN NULL ELSE CURRENT_TIMESTAMP END,review_state=?
+                            WHERE id=? AND project_id=? AND input=? AND output=? AND label_origin=? AND group_key=? AND human_verdict=? AND review_state=? AND human_reviewed_at IS ?""",
+                            (verdict,verdict,state,int(eid),pid,expected['input'],expected['output'],expected['label_origin'],expected['group_key'],expected['human_verdict'],expected['review_state'],expected.get('human_reviewed_at')))
+                        if not cur.rowcount:
+                            if db.execute('SELECT 1 FROM examples WHERE id=? AND project_id=?',(eid,pid)).fetchone(): raise ValueError('This example changed. Reload it before reviewing.')
+                            raise LookupError('Example not found')
+                        row=dict(db.execute('SELECT id,input,output,label_origin,review_state,group_key,human_verdict,human_reviewed_at FROM examples WHERE id=?',(eid,)).fetchone())
+                        db.commit();return self.send_json(200,row)
+                    raise LookupError('Not found')
+                cleanup_match=re.fullmatch(r'/api/v1/projects/(\d+)/examples/cleanup',path)
+                if cleanup_match and method=='POST':
+                    pid=int(cleanup_match.group(1));require_project(db,pid);data=self.read_json()
+                    if type(data.get('preview')) is not bool: raise ValueError('Specify whether this is a preview')
+                    if not data['preview']:
+                        db.commit();db.execute('BEGIN IMMEDIATE')
+                    preview,selection,params=cleanup_selection(db,pid,data)
+                    if data['preview']: return self.send_json(200,preview)
+                    token=data.get('token')
+                    if not isinstance(token,str) or token!=preview['token']: raise ValueError('Examples or snapshots changed since the preview. Review the updated selection and try again.')
+                    if not preview['count']: raise ValueError('No examples selected')
+                    db.execute('UPDATE example_counter SET value=MAX(value,(SELECT COALESCE(MAX(id),0) FROM examples)) WHERE id=1')
+                    db.execute('CREATE TEMP TABLE cleanup_ids (id INTEGER PRIMARY KEY)')
+                    db.execute('INSERT INTO cleanup_ids '+selection,params)
+                    db.execute('DELETE FROM example_sources WHERE example_id IN (SELECT id FROM cleanup_ids)')
+                    deleted=db.execute('DELETE FROM examples WHERE project_id=? AND id IN (SELECT id FROM cleanup_ids)',(pid,)).rowcount
+                    db.commit();return self.send_json(200,{'deleted':deleted,'snapshots':preview['snapshots']})
                 match = re.fullmatch(r'/api/v1/projects/(\d+)(?:/(examples|imports|versions|runs|context|heldout|prompts|summary)(?:/(\d+))?)?', path)
                 if not match:
                     raise LookupError('Not found')
@@ -882,7 +956,7 @@ def handler_for(db_path):
                         return self.send_json(200, {'examples': rows})
                     if method == 'POST' and not item_id:
                         values = example_data(self.read_json())
-                        cur = db.execute('INSERT INTO examples (project_id,input,output,label_origin,review_state,group_key) VALUES (?,?,?,?,?,?)', (pid, *values))
+                        cur = db.execute('INSERT INTO examples (id,project_id,input,output,label_origin,review_state,group_key) VALUES (?,?,?,?,?,?,?)', (next_example_id(db),pid,*values))
                         db.commit()
                         return self.send_json(201, dict(db.execute('SELECT * FROM examples WHERE id=?', (cur.lastrowid,)).fetchone()))
                     if method == 'PUT' and item_id:
@@ -897,8 +971,13 @@ def handler_for(db_path):
                             if 'group_id' in original:
                                 values = (values[0], values[1], original.get('derived_label_origin', 'model-assisted'), values[3], original['group_id'])
                         condition = ' AND input=? AND output=? AND label_origin=? AND review_state=? AND group_key=?' if expected is not None else ''
-                        params = (*values, item_id, pid, *(tuple(expected[k] for k in ('input','output','label_origin','review_state','group_key')) if expected is not None else ()))
-                        cur = db.execute('UPDATE examples SET input=?,output=?,label_origin=?,review_state=?,group_key=? WHERE id=? AND project_id=?' + condition, params)
+                        inp,out,origin,review,group=values
+                        params = (inp,out,origin,inp,out,review,group,inp,out,inp,out,item_id,pid,*(tuple(expected[k] for k in ('input','output','label_origin','review_state','group_key')) if expected is not None else ()))
+                        cur = db.execute("""UPDATE examples SET input=?,output=?,label_origin=?,
+                            review_state=CASE WHEN human_verdict='rejected' THEN 'needs-review' WHEN human_verdict='approved' AND (input<>? OR output<>?) THEN 'unreviewed' ELSE ? END,
+                            group_key=?,human_verdict=CASE WHEN human_verdict='approved' AND (input<>? OR output<>?) THEN '' ELSE human_verdict END,
+                            human_reviewed_at=CASE WHEN human_verdict='approved' AND (input<>? OR output<>?) THEN NULL ELSE human_reviewed_at END
+                            WHERE id=? AND project_id=?""" + condition, params)
                         if not cur.rowcount:
                             if expected is not None and db.execute('SELECT 1 FROM examples WHERE id=? AND project_id=?', (item_id,pid)).fetchone():
                                 raise ValueError('This example changed. Refresh it before saving your edit.')
@@ -914,7 +993,7 @@ def handler_for(db_path):
                         db.commit()
                         return self.send_json(200 if data.get('preview') is True else 201,result)
                     if method == 'GET':
-                        return self.send_json(200, {'imports': [dict(r) for r in db.execute('SELECT id,filename,sha256,created_at FROM imports WHERE project_id=? ORDER BY id DESC', (pid,))]})
+                        return self.send_json(200, {'imports': [dict(r) for r in db.execute('SELECT i.id,i.filename,i.sha256,i.created_at,(SELECT count(*) FROM examples e WHERE e.project_id=i.project_id AND e.import_id=i.id) AS working_count FROM imports i WHERE i.project_id=? ORDER BY i.id DESC', (pid,))]})
                 if resource == 'versions':
                     if method == 'DELETE' and item_id:
                         db.commit(); db.execute('BEGIN IMMEDIATE')

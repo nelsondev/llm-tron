@@ -358,6 +358,88 @@ class ProjectAPITest(unittest.TestCase):
         self.assertAlmostEqual(data['seconds_per_step'],10,places=2)
         self.assertIsNone(self.request('GET',base+'/training-estimate?model=another%2Fmodel')[1]['seconds_per_step'])
 
+    def test_bulk_example_cleanup_previews_guards_and_preserves_snapshots(self):
+        _,project=self.request('POST','/api/v1/projects',{'name':'Cleanup','task_type':'text'}); pid=project['id']; base=f'/api/v1/projects/{pid}'
+        _,other=self.request('POST','/api/v1/projects',{'name':'Other cleanup','task_type':'text'})
+        _,other_example=self.request('POST',f"/api/v1/projects/{other['id']}/examples",{'input':'keep other','output':'yes'})
+        content='\n'.join(json.dumps({'id':f'recipe-{i}','input':f'bad {i}','output':'recipe'}) for i in range(4))
+        status,imported=self.request('POST',base+'/imports',{'filename':'recipes.jsonl','content':content})
+        self.assertEqual(status,201); import_id=imported['import_id']
+        _,manual=self.request('POST',base+'/examples',{'input':'keep me','output':'yes'})
+        all_examples=self.request('GET',base+'/examples')[1]['examples']
+        imported_ids=[item['id'] for item in all_examples if item.get('import_id')==import_id]
+        with database(Path(self.tmp.name)/'data.sqlite3') as db:
+            vid=db.execute("INSERT INTO versions(project_id,name,seed,sha256) VALUES (?,'saved','42','hash')",(pid,)).lastrowid
+            db.execute('INSERT INTO version_examples(version_id,example_id,split,snapshot) VALUES (?,?,?,?)',(vid,imported_ids[0],'valid',json.dumps({'input':'bad 0','output':'recipe'})))
+        imports=self.request('GET',base+'/imports')[1]['imports'];self.assertEqual(imports[0]['working_count'],4)
+        endpoint=base+'/examples/cleanup'; select={'scope':'import','import_id':import_id,'search':''}
+        status,preview=self.request('POST',endpoint,{**select,'preview':True})
+        self.assertEqual(status,200);self.assertEqual((preview['count'],preview['snapshots']),(4,1))
+        self.assertEqual(self.request('POST',f"/api/v1/projects/{other['id']}/examples/cleanup",{**select,'preview':True})[0],400)
+        with database(Path(self.tmp.name)/'data.sqlite3') as db: db.execute('UPDATE examples SET output=? WHERE id=?',('edited',imported_ids[1]))
+        status,_=self.request('POST',endpoint,{**select,'preview':False,'token':preview['token']});self.assertEqual(status,400)
+        preview=self.request('POST',endpoint,{**select,'preview':True})[1]
+        status,result=self.request('POST',endpoint,{**select,'preview':False,'token':preview['token']})
+        self.assertEqual((status,result['deleted']),(200,4))
+        remaining=self.request('GET',base+'/examples')[1]['examples'];self.assertEqual([e['id'] for e in remaining],[manual['id']])
+        with database(Path(self.tmp.name)/'data.sqlite3') as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM version_examples WHERE version_id=?',(vid,)).fetchone()[0],1)
+            self.assertEqual(db.execute('SELECT count(*) FROM imports WHERE id=?',(import_id,)).fetchone()[0],1)
+            self.assertEqual(db.execute('SELECT count(*) FROM example_sources').fetchone()[0],0)
+        search=self.request('POST',endpoint,{'scope':'search','search':'KEEP','import_id':None,'preview':True})[1]
+        self.assertEqual(search['count'],1)
+        self.assertEqual(self.request('POST',endpoint,{'scope':'search','search':'','import_id':None,'preview':True})[0],400)
+        self.assertEqual(self.request('POST',endpoint,{'scope':'all','search':'','import_id':None,'preview':False,'token':search['token']})[0],200)
+        _,created=self.request('POST',base+'/examples',{'input':'new','output':'yes'})
+        self.assertGreater(created['id'],max([manual['id'],*imported_ids]))
+        self.assertEqual(self.request('GET',f"/api/v1/projects/{other['id']}/examples")[1]['examples'][0]['id'],other_example['id'])
+
+    def test_human_review_excludes_only_rejections_and_preserves_snapshots(self):
+        _,project=self.request('POST','/api/v1/projects',{'name':'Review','task_type':'text'}); base=f"/api/v1/projects/{project['id']}"
+        examples=[]
+        for n in range(6):
+            _,item=self.request('POST',base+'/examples',{'input':f'question {n}','output':f'answer {n}'})
+            examples.append(item)
+        _,original=self.request('POST',base+'/versions',{'name':'before'})
+        queue=self.request('GET',base+'/examples/review?filter=pending')[1]
+        self.assertEqual(queue['counts'],{'pending':6,'approved':0,'rejected':0})
+        item=queue['examples'][0]; path=base+f"/examples/review/{item['id']}"
+        status,rejected=self.request('PUT',path,{'verdict':'rejected','expected':item})
+        self.assertEqual((status,rejected['human_verdict'],rejected['review_state']),(200,'rejected','needs-review'))
+        self.assertEqual(self.request('PUT',path,{'verdict':'approved','expected':item})[0],400)
+        _,snapshot=self.request('POST',base+'/versions',{'name':'after'})
+        old=self.request('GET',base+f"/versions/{original['id']}")[1]['examples']
+        new=self.request('GET',base+f"/versions/{snapshot['id']}")[1]['examples']
+        self.assertEqual(len(old),6);self.assertEqual(len(new),5)
+        self.assertNotIn(item['id'],[x['example']['id'] for x in new])
+        self.assertTrue(any(x['example']['human_verdict']=='' for x in new))
+        changed={k:rejected[k] for k in ('input','output','label_origin','review_state','group_key')};changed['output']='corrected answer'
+        _,edited=self.request('PUT',base+f"/examples/{item['id']}",changed)
+        self.assertEqual(edited['human_verdict'],'rejected')
+        status,approved=self.request('PUT',path,{'verdict':'approved','expected':edited})
+        self.assertEqual((status,approved['human_verdict'],approved['review_state']),(200,'approved','reviewed'))
+        status,undone=self.request('PUT',path,{'verdict':'rejected','expected':approved})
+        self.assertEqual((status,undone['human_verdict']),(200,'rejected'))
+        _,approved=self.request('PUT',path,{'verdict':'approved','expected':undone})
+        changed={k:approved[k] for k in ('input','output','label_origin','review_state','group_key')};changed['input']='new wording'
+        _,edited=self.request('PUT',base+f"/examples/{item['id']}",changed)
+        self.assertEqual((edited['human_verdict'],edited['review_state']),('','unreviewed'))
+        _,final=self.request('POST',base+'/versions',{'name':'restored'})
+        final_examples=self.request('GET',base+f"/versions/{final['id']}")[1]['examples']
+        self.assertIn(item['id'],[x['example']['id'] for x in final_examples])
+
+    def test_preserved_split_version_excludes_rejected_but_keeps_unreviewed(self):
+        _,project=self.request('POST','/api/v1/projects',{'name':'Preserved review','task_type':'text'}); pid=project['id'];base=f'/api/v1/projects/{pid}'
+        with database(Path(self.tmp.name)/'data.sqlite3') as db:
+            db.execute("INSERT INTO project_context(project_id,details,system_prompt,output_schema,split_policy) VALUES (?,'{}','','{}','preserve_text')",(pid,))
+            for i,split in enumerate(('train','train','valid','valid'),1):
+                eid=db.execute("INSERT INTO examples(project_id,input,output,label_origin,review_state,human_verdict) VALUES (?,?,?,'imported','unreviewed',?)",(pid,f'unique input {i}',f'output {i}','rejected' if i==1 else '')).lastrowid
+                db.execute('INSERT INTO example_sources(example_id,source_id,original_split,source_record) VALUES (?,?,?,?)',(eid,str(i),split,'{}'))
+        status,version=self.request('POST',base+'/versions',{'name':'snapshot'})
+        self.assertEqual(status,201)
+        rows=self.request('GET',base+f"/versions/{version['id']}")[1]['examples']
+        self.assertEqual(len(rows),3);self.assertTrue(all(r['example']['human_verdict']=='' for r in rows))
+
     def test_estimate_and_suggestion_require_matching_provenance(self):
         import hashlib
         _,project=self.request('POST','/api/v1/projects',{'name':'Matching','task_type':'text'})
