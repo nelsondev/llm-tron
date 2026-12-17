@@ -36,6 +36,8 @@ def database(path):
         CREATE TABLE IF NOT EXISTS heldout_examples (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id), source_id TEXT NOT NULL, input TEXT NOT NULL, source_record TEXT NOT NULL, human_output TEXT, reviewer TEXT, reviewed_at TEXT, UNIQUE(project_id,source_id));
         CREATE TABLE IF NOT EXISTS runs (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id), version_id INTEGER NOT NULL REFERENCES versions(id), name TEXT NOT NULL, base_model TEXT NOT NULL, config TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
     ''')
+    if 'icon' not in {r['name'] for r in db.execute('PRAGMA table_info(projects)')}:
+        db.execute("ALTER TABLE projects ADD COLUMN icon TEXT NOT NULL DEFAULT 'cube'")
     if 'deleted_at' not in {r['name'] for r in db.execute('PRAGMA table_info(projects)')}:
         db.execute('ALTER TABLE projects ADD COLUMN deleted_at TEXT')
     if 'group_id' not in {r['name'] for r in db.execute('PRAGMA table_info(projects)')}:
@@ -59,6 +61,15 @@ def require_project(db, project_id):
     if row is None:
         raise LookupError('Project not found')
     return row
+
+
+PROJECT_ICONS = frozenset({'cube', 'beaker', 'book-open', 'code-bracket', 'command-line', 'cpu-chip', 'document-text', 'globe-alt', 'light-bulb', 'sparkles', 'academic-cap', 'chat-bubble-left-right', 'circle-stack', 'heart', 'musical-note', 'paint-brush', 'rocket-launch', 'wrench-screwdriver'})
+
+
+def project_icon(value):
+    if not isinstance(value, str) or value not in PROJECT_ICONS:
+        raise ValueError('Choose a valid project icon')
+    return value
 
 
 def project_data(data):

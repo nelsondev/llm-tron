@@ -13,7 +13,7 @@ from urllib.parse import urlparse, parse_qs
 from urllib.error import URLError
 
 from .training_options import advanced_options
-from .store import database, require_project, project_data, example_data, import_examples, create_version, canonical
+from .store import database, require_project, project_data, project_icon, example_data, import_examples, create_version, canonical
 from . import jobs, tasks, optimization, worker_auth, activity_progress, storage_cleanup
 from .model_search import search_models
 from .export_dataset import export_version
@@ -603,8 +603,8 @@ def handler_for(db_path):
                     if method == 'GET':
                         return self.send_json(200, {'projects': [dict(r) for r in db.execute('SELECT * FROM projects WHERE deleted_at IS NULL ORDER BY id DESC')]})
                     if method == 'POST':
-                        values = project_data(self.read_json())
-                        cur = db.execute('INSERT INTO projects (name,description,task_type) VALUES (?,?,?)', values)
+                        data = self.read_json(); values = project_data(data); icon = project_icon(data.get('icon', 'cube'))
+                        cur = db.execute('INSERT INTO projects (name,description,task_type,icon) VALUES (?,?,?,?)', (*values, icon))
                         db.commit()
                         return self.send_json(201, dict(require_project(db, cur.lastrowid)))
                 estimate_match = re.fullmatch(r'/api/v1/projects/(\d+)/training-estimate', path)
@@ -691,8 +691,9 @@ def handler_for(db_path):
                         db.execute('UPDATE projects SET deleted_at=CURRENT_TIMESTAMP WHERE id=?',(pid,));db.commit()
                         return self.send_json(200, {'ok':True})
                     if method == 'PUT':
-                        values = project_data(self.read_json())
-                        db.execute('UPDATE projects SET name=?,description=?,task_type=? WHERE id=?', (*values, pid))
+                        data = self.read_json(); values = project_data(data)
+                        icon = project_icon(data['icon']) if 'icon' in data else require_project(db,pid)['icon']
+                        db.execute('UPDATE projects SET name=?,description=?,task_type=?,icon=? WHERE id=?', (*values, icon, pid))
                         db.commit()
                         return self.send_json(200, dict(require_project(db, pid)))
                 if resource == 'context' and method == 'GET' and not item_id:

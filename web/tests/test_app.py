@@ -43,6 +43,34 @@ class ProjectAPITest(unittest.TestCase):
         headers, result = socket.output.getvalue().split(b'\r\n\r\n', 1)
         return int(headers.split(b' ', 2)[1]), json.loads(result)
 
+    def test_existing_project_migrates_to_default_icon(self):
+        import sqlite3
+        path=Path(self.tmp.name)/'legacy.sqlite3'
+        with sqlite3.connect(path) as db:
+            db.execute("CREATE TABLE projects (id INTEGER PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL, task_type TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)")
+            db.execute("INSERT INTO projects(id,name,description,task_type) VALUES (1,'Legacy','kept','text')")
+        with database(path) as db:
+            row=db.execute('SELECT name,description,icon FROM projects WHERE id=1').fetchone()
+            self.assertEqual(tuple(row),('Legacy','kept','cube'))
+        with database(path) as db:
+            self.assertEqual(db.execute('SELECT icon FROM projects WHERE id=1').fetchone()[0],'cube')
+
+    def test_project_icon_persists_and_old_clients_keep_it(self):
+        status, project = self.request('POST', '/api/v1/projects', {'name':'Icon test','task_type':'text','icon':'beaker'})
+        self.assertEqual(status,201)
+        self.assertEqual(project['icon'],'beaker')
+        path=f"/api/v1/projects/{project['id']}"
+        self.assertEqual(self.request('GET',path)[1]['icon'],'beaker')
+        status, project = self.request('PUT',path,{'name':'Renamed','task_type':'text'})
+        self.assertEqual(status,200)
+        self.assertEqual(project['icon'],'beaker')
+        status, project = self.request('PUT',path,{'name':'Renamed','task_type':'text','icon':'cube'})
+        self.assertEqual(status,200)
+        self.assertEqual(project['icon'],'cube')
+        self.assertEqual(self.request('PUT',path,{'name':'Renamed','task_type':'text','icon':'not-an-icon'})[0],400)
+        self.assertEqual(self.request('GET',path)[1]['icon'],'cube')
+        self.assertEqual(self.request('POST','/api/v1/projects',{'name':'Default','task_type':'text'})[1]['icon'],'cube')
+
     def test_reruns_and_stats(self):
         with patch.dict(os.environ, {'LLM_TRON_WORKER_TOKEN':'worker-secret','LLM_TRON_TRAINING_ENABLED':'1'}):
             _,project=self.request('POST','/api/v1/projects',{'name':'Retries','task_type':'text'})
