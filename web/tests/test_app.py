@@ -381,6 +381,45 @@ class ProjectAPITest(unittest.TestCase):
         self.assertEqual(data['suggestion']['learning_rate'],0.0001)
         self.assertIsNone(self.request('GET',base+'/training-estimate'+query.replace('sequence=1024','sequence=2048'))[1]['suggestion'])
 
+    def test_study_timing_uses_matching_completed_and_pruned_attempts(self):
+        import hashlib
+        from llmtron import optimization
+        _,project=self.request('POST','/api/v1/projects',{'name':'Study timing','task_type':'text'}); pid=project['id']
+        revision='a'*40
+        config={'model_revision':revision,'batch_size':2,'gradient_accumulation_steps':4,'max_seq_length':1024,'steps':100,'prompt_sha256':hashlib.sha256(b'').hexdigest()}
+        with database(Path(self.tmp.name)/'data.sqlite3') as db:
+            jobs.install(db);optimization.install(db)
+            vid=db.execute("INSERT INTO versions(project_id,name,seed,sha256) VALUES (?,'v','42','hash')",(pid,)).lastrowid
+            source=db.execute("INSERT INTO runs(project_id,version_id,name,base_model,config,status) VALUES (?,?,'source','example/model',?,'draft')",(pid,vid,json.dumps(config))).lastrowid
+            sid=db.execute("INSERT INTO optimization_studies(project_id,source_run_id,name,search_space,trial_limit,state) VALUES (?,?,'study','{}',10,'completed')",(pid,source)).lastrowid
+            for number,state,pruned,seconds,batch in [(1,'completed',None,120,2),(2,'cancelled',25,60,2),(3,'cancelled',35,90,2),(4,'cancelled',None,300,2),(5,'completed',None,600,4)]:
+                runstate='completed' if state=='completed' else 'cancelled'
+                rid=db.execute("INSERT INTO runs(project_id,version_id,name,base_model,config,status) VALUES (?,?,?,'example/model',?,?)",(pid,vid,f'trial {number}',json.dumps({**config,'batch_size':batch}),runstate)).lastrowid
+                db.execute('INSERT INTO optimization_trials(study_id,number,run_id,params,pruned_at_step) VALUES (?,?,?,\'{}\',?)',(sid,number,rid,pruned))
+                db.execute("INSERT INTO job_attempts(run_id,lease_hash,state,created_at,updated_at) VALUES (?,'hash',?,datetime('now',?),datetime('now'))",(rid,state,f'-{seconds} seconds'))
+        query=f'?model=example%2Fmodel&revision={revision}&version_id={vid}&batch_size=2&accumulation=4&sequence=1024&planned_steps=100'
+        data=self.request('GET',f'/api/v1/projects/{pid}/training-estimate'+query)[1]
+        self.assertEqual(data['study_timing']['attempts'],3)
+        self.assertEqual(data['study_timing']['completed'],1)
+        self.assertAlmostEqual(data['study_timing']['seconds_per_attempt'],90,places=1)
+        self.assertIsNone(self.request('GET',f'/api/v1/projects/{pid}/training-estimate'+query.replace('sequence=1024','sequence=2048'))[1]['study_timing'])
+        self.assertIsNone(self.request('GET',f'/api/v1/projects/{pid}/training-estimate'+query.replace('planned_steps=100','planned_steps=1000'))[1]['study_timing'])
+
+    def test_study_timing_falls_back_to_completed_run_throughput(self):
+        import hashlib
+        _,project=self.request('POST','/api/v1/projects',{'name':'Run timing','task_type':'text'}); pid=project['id']; revision='a'*40
+        config={'steps':100,'model_revision':revision,'batch_size':2,'gradient_accumulation_steps':4,'max_seq_length':1024,'prompt_sha256':hashlib.sha256(b'').hexdigest()}
+        with database(Path(self.tmp.name)/'data.sqlite3') as db:
+            jobs.install(db)
+            vid=db.execute("INSERT INTO versions(project_id,name,seed,sha256) VALUES (?,'v','42','hash')",(pid,)).lastrowid
+            for i in range(3):
+                rid=db.execute("INSERT INTO runs(project_id,version_id,name,base_model,config,status) VALUES (?,?,?,'example/model',?,'completed')",(pid,vid,f'run {i}',json.dumps(config))).lastrowid
+                db.execute("INSERT INTO job_attempts(run_id,lease_hash,state,created_at,updated_at) VALUES (?,'hash','completed',datetime('now','-100 seconds'),datetime('now'))",(rid,))
+        query=f'?model=example%2Fmodel&revision={revision}&version_id={vid}&batch_size=2&accumulation=4&sequence=1024&planned_steps=200'
+        timing=self.request('GET',f'/api/v1/projects/{pid}/training-estimate'+query)[1]['study_timing']
+        self.assertEqual((timing['source'],timing['attempts']),('step_rate',3))
+        self.assertAlmostEqual(timing['seconds_per_attempt'],200,places=1)
+
     def test_auto_training_requires_capable_worker(self):
         with patch.dict(os.environ, {'LLM_TRON_WORKER_TOKEN':'worker','LLM_TRON_TRAINING_ENABLED':'1'}):
             _,project=self.request('POST','/api/v1/projects',{'name':'Automatic','task_type':'text'})

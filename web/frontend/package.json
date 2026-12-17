@@ -5,7 +5,7 @@
   "type": "module",
   "scripts": {
     "build": "vite build",
-    "test": "node tests/icons.mjs && node tests/router.mjs && node tests/example-format.mjs && node tests/view-preferences.mjs && node tests/worker-output.mjs && node tests/loss-chart-data.mjs && node tests/load-part.mjs && node tests/code-formatter.mjs"
+    "test": "node tests/icons.mjs && node tests/router.mjs && node tests/example-format.mjs && node tests/view-preferences.mjs && node tests/worker-output.mjs && node tests/loss-chart-data.mjs && node tests/load-part.mjs && node tests/code-formatter.mjs && node tests/training-budget.mjs"
   },
   "dependencies": {
     "@codemirror/autocomplete": "6.20.4",

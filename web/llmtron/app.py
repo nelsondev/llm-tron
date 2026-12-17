@@ -691,6 +691,9 @@ def handler_for(db_path):
                     accumulation=query.get('accumulation',[''])[0]
                     sequence=query.get('sequence',[''])[0]
                     prompt_id=query.get('prompt_id',[''])[0]
+                    planned_steps=query.get('planned_steps',[''])[0]
+                    if planned_steps and (not planned_steps.isdigit() or not 1<=int(planned_steps)<=10000):
+                        raise ValueError('Invalid planned training steps')
                     comparable=all((version,revision,batch,accumulation,sequence))
                     prompt_hash=None
                     if comparable:
@@ -705,7 +708,7 @@ def handler_for(db_path):
                         else:
                             prompt=db.execute('SELECT system_prompt AS content FROM project_context WHERE project_id=?',(pid,)).fetchone()
                         prompt_hash=hashlib.sha256((prompt['content'] if prompt else '').encode()).hexdigest()
-                    rates=[]; best=None
+                    rates=[]; best=None; study_durations=[]
                     rows=db.execute("""SELECT a.id,a.created_at,a.updated_at,r.id AS run_id,r.version_id,r.config,
                         (julianday(a.updated_at)-julianday(a.created_at))*86400 AS seconds
                         FROM job_attempts a JOIN runs r ON r.id=a.run_id
@@ -728,7 +731,35 @@ def handler_for(db_path):
                             scored=optimization.score_info(db,row['run_id'],settings)
                             if type(rate) in (float,int) and 0.000001<=rate<=0.001 and scored and (best is None or scored['loss']<best['validation_loss']):
                                 best={'learning_rate':rate,'validation_loss':scored['loss'],'run_id':row['run_id']}
-                    return self.send_json(200,{'seconds_per_step':statistics.median(rates) if rates else None,'samples':len(rates),'matched_settings':comparable,'suggestion':best})
+                    # Include completed and genuinely pruned study attempts: they
+                    # both consume the study limit, unlike failures and user cancellations.
+                    if comparable and planned_steps:
+                        optimization.install(db)
+                        history=db.execute("""SELECT a.id,a.state,r.version_id,r.config,t.pruned_at_step,
+                            (julianday(a.updated_at)-julianday(a.created_at))*86400 AS seconds
+                            FROM optimization_trials t JOIN optimization_studies s ON s.id=t.study_id
+                            JOIN runs r ON r.id=t.run_id JOIN job_attempts a ON a.id=(SELECT MAX(x.id) FROM job_attempts x WHERE x.run_id=r.id)
+                            WHERE s.project_id=? AND s.deleted_at IS NULL AND r.deleted_at IS NULL AND r.base_model=?
+                            AND (a.state='completed' OR (a.state='cancelled' AND t.pruned_at_step IS NOT NULL))
+                            ORDER BY a.id DESC LIMIT 300""",(pid,model)).fetchall()
+                        for row in history:
+                            settings=json.loads(row['config']); seconds=row['seconds']
+                            past_steps=settings.get('steps'); target_steps=int(planned_steps)
+                            if (type(past_steps) is not int or not target_steps/2 <= past_steps <= target_steps*2
+                                or row['version_id'] != int(version) or settings.get('model_revision') != revision
+                                or settings.get('batch_size') != int(batch) or settings.get('gradient_accumulation_steps') != int(accumulation)
+                                or settings.get('max_seq_length') != int(sequence) or settings.get('prompt_sha256') != prompt_hash): continue
+                            if seconds and 1 <= seconds <= 604800:
+                                study_durations.append((seconds,row['state']=='completed'))
+                            if len(study_durations)>=60: break
+                    timing = None
+                    if len(study_durations)>=3 and any(completed for _,completed in study_durations):
+                        timing={'seconds_per_attempt':sum(seconds for seconds,_ in study_durations)/len(study_durations),
+                                'attempts':len(study_durations),'completed':sum(completed for _,completed in study_durations),'source':'study'}
+                    elif comparable and planned_steps and len(rates)>=3:
+                        timing={'seconds_per_attempt':statistics.median(rates)*int(planned_steps),
+                                'attempts':len(rates),'completed':len(rates),'source':'step_rate'}
+                    return self.send_json(200,{'seconds_per_step':statistics.median(rates) if rates else None,'samples':len(rates),'matched_settings':comparable,'suggestion':best,'study_timing':timing})
                 match = re.fullmatch(r'/api/v1/projects/(\d+)(?:/(examples|imports|versions|runs|context|heldout|prompts|summary)(?:/(\d+))?)?', path)
                 if not match:
                     raise LookupError('Not found')

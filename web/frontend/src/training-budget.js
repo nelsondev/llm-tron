@@ -7,3 +7,15 @@ export function recommendedStepRange(examples, batchSize, accumulation, preset =
   const high = Math.min(10000, Math.max(low + 1, Math.ceil(perEpoch * epochs[1])))
   return [low, high]
 }
+
+// Observed wall time includes setup, validation and pruning for prior trials.
+export function recommendedTrialPresets(timing) {
+  const hours = {quick:1, balanced:4, thorough:12}
+  const defaults = {quick:6, balanced:12, thorough:24}
+  const seconds = timing?.seconds_per_attempt
+  const usable = Number.isFinite(seconds) && seconds > 0 && timing?.attempts >= 3 && timing?.completed >= 1
+  return Object.fromEntries(Object.entries(hours).map(([name, budget]) => [name, {
+    hours:budget,
+    trials:usable ? Math.max(2, Math.min(96, Math.floor(budget * 3600 * 0.8 / seconds))) : defaults[name],
+  }]))
+}
