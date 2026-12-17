@@ -503,7 +503,7 @@ def handler_for(db_path):
                     self.end_headers()
                     self.wfile.write(content)
                     return
-                match_study = re.fullmatch(r'/api/v1/projects/(\d+)/optimizations(?:/(\d+)(?:/(start|cancel|pause|resume|prune-adapters))?)?', path)
+                match_study = re.fullmatch(r'/api/v1/projects/(\d+)/optimizations(?:/(\d+)(?:/(start|cancel|pause|resume|prune-adapters|analysis|importance))?)?', path)
                 if match_study:
                     pid, sid, action = match_study.groups()
                     require_project(db, pid); optimization.install(db)
@@ -522,6 +522,8 @@ def handler_for(db_path):
                         return self.send_json(200,result)
                     if method == 'GET' and sid and not action:
                         return self.send_json(200, optimization.details(db, pid, sid))
+                    if method == 'GET' and sid and action in ('analysis','importance'):
+                        return self.send_json(200, optimization.analysis(db,pid,sid,importance=action=='importance'))
                     if method == 'POST' and sid and action:
                         self.read_json()
                         if not training_enabled: return self.send_json(503, {'error': 'Training is disabled'})

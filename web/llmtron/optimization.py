@@ -100,6 +100,48 @@ def details(db, project_id, study_id):
     return {'study': value, 'trials': trials}
 
 
+def analysis(db, project_id, study_id, importance=False):
+    """Fetch measured checkpoints on demand; never infer missing historical values."""
+    group=details(db,project_id,study_id)
+    if importance:
+        space=group['study']['search_space']
+        complete=[t for t in group['trials'] if t['status']=='completed' and type(t['validation_loss']) in (int,float) and all(k in t['params'] for k in space)]
+        if len(complete)<10:
+            return {'count':len(complete),'importance':None,'message':'At least 10 completed, scored trials with the same search parameters are needed.'}
+        import optuna
+        distributions={k:(optuna.distributions.IntDistribution(*v) if k in ('steps','lora_rank') else optuna.distributions.FloatDistribution(*v,log=(k=='learning_rate'))) for k,v in space.items()}
+        study=optuna.create_study(direction='minimize')
+        for trial in complete:
+            study.add_trial(optuna.trial.create_trial(params={k:trial['params'][k] for k in space},distributions=distributions,value=trial['validation_loss']))
+        try:
+            values=optuna.importance.get_param_importances(study,evaluator=optuna.importance.PedAnovaImportanceEvaluator(target_quantile=0.2))
+        except (ValueError,RuntimeError,ZeroDivisionError) as exc:
+            return {'count':len(complete),'importance':None,'message':f'Importance unavailable for these trials: {exc}'}
+        if not values or not all(math.isfinite(v) for v in values.values()):
+            return {'count':len(complete),'importance':None,'message':'There is not enough variation to estimate importance.'}
+        return {'count':len(complete),'importance':values,'method':'PED-ANOVA','top_fraction':0.2}
+    trials=[]
+    for trial in group['trials']:
+        attempt=db.execute('SELECT id FROM job_attempts WHERE run_id=? ORDER BY id DESC LIMIT 1',(trial['id'],)).fetchone()
+        if not attempt: continue
+        checkpoints=[]
+        for row in db.execute("SELECT message FROM job_events WHERE attempt_id=? AND kind='log' AND instr(message, '\"validation_loss\"')>0 ORDER BY id",(attempt['id'],)):
+            try:
+                event=json.loads(row['message']); step=event.get('step'); loss=event.get('validation_loss')
+                if event.get('event')=='checkpoint' and type(step) is int and step>0 and type(loss) in (int,float) and math.isfinite(loss): checkpoints.append({'step':step,'loss':loss})
+            except (ValueError,TypeError,AttributeError): pass
+        actual=None
+        for row in db.execute("SELECT message FROM job_events WHERE attempt_id=? AND kind='log' AND (instr(message, '\"step\"')>0 OR instr(message, '\"completed_steps\"')>0) ORDER BY id DESC",(attempt['id'],)):
+            try:
+                event=json.loads(row['message']); step=event.get('completed_steps',event.get('step'))
+                if type(step) is int and step>0: actual=step; break
+            except (ValueError,TypeError,AttributeError): pass
+        if checkpoints:
+            best=min(checkpoints,key=lambda p:p['loss'])
+            trials.append({'id':trial['id'],'number':trial['number'],'status':trial['display_status'],'params':trial['params'],'config':trial['config'],'validation_loss':trial['validation_loss'],'checkpoints':checkpoints,'best_step':best['step'],'best_loss':best['loss'],'actual_steps':actual,'planned_steps':trial['config'].get('steps'),'pruned_at_step':trial['pruned_at_step']})
+    return {'trials':trials}
+
+
 def list_summary(db, project_id, study_id):
     """Small card summary; trial details and artifacts are loaded on demand."""
     study=db.execute('SELECT * FROM optimization_studies WHERE id=? AND project_id=? AND deleted_at IS NULL',(study_id,project_id)).fetchone()

@@ -23,6 +23,33 @@ class OptimizationTest(unittest.TestCase):
     def tearDown(self):
         self.context.__exit__(None,None,None); self.temp.cleanup()
 
+    def test_analysis_uses_recorded_checkpoints_and_actual_steps(self):
+        db=self.db; sid=optimization.create(db,1,1,'analysis',self.data)
+        config={'model_revision':'abc','settings_version':2,'steps':300,'checkpoint_policy':'best_latest'}
+        rid=db.execute("INSERT INTO runs(project_id,version_id,name,base_model,config,status) VALUES (1,1,'trial','model',?,'completed')",(canonical(config),)).lastrowid
+        db.execute('INSERT INTO optimization_trials(study_id,number,run_id,params) VALUES (?,1,?,?)',(sid,rid,canonical({'learning_rate':.0001,'lora_rank':8})))
+        aid=db.execute("INSERT INTO job_attempts(run_id,lease_hash,state) VALUES (?,'x','completed')",(rid,)).lastrowid
+        for event in ({'event':'checkpoint','step':50,'validation_loss':2.0},{'event':'checkpoint','step':100,'validation_loss':1.0},{'event':'checkpoint','step':150,'validation_loss':1.5},{'status':'completed','completed_steps':160,'validation_loss':1.0}):
+            db.execute("INSERT INTO job_events(attempt_id,kind,message) VALUES (?,'log',?)",(aid,canonical(event)))
+        result=optimization.analysis(db,1,sid)['trials'][0]
+        self.assertEqual((result['best_step'],result['best_loss'],result['planned_steps'],result['actual_steps']),(100,1.0,300,160))
+        self.assertEqual([p['step'] for p in result['checkpoints']],[50,100,150])
+        self.assertIsNone(optimization.analysis(db,1,sid,importance=True)['importance'])
+        with self.assertRaises(LookupError): optimization.analysis(db,2,sid)
+
+    def test_importance_uses_only_completed_trials(self):
+        db=self.db; sid=optimization.create(db,1,1,'importance',self.data)
+        for i in range(12):
+            config={'model_revision':'abc','settings_version':2,'steps':100,'checkpoint_policy':'best_latest'}
+            rid=db.execute("INSERT INTO runs(project_id,version_id,name,base_model,config,status) VALUES (1,1,?,'model',?,'completed')",(f'trial {i}',canonical(config))).lastrowid
+            db.execute('INSERT INTO optimization_trials(study_id,number,run_id,params) VALUES (?,?,?,?)',(sid,i+1,rid,canonical({'learning_rate':.00001+i*.00002,'lora_rank':4+i})))
+            aid=db.execute("INSERT INTO job_attempts(run_id,lease_hash,state) VALUES (?,'x','completed')",(rid,)).lastrowid
+            db.execute("INSERT INTO job_events(attempt_id,kind,message) VALUES (?,'log',?)",(aid,canonical({'event':'checkpoint','step':50,'validation_loss':1+i/10})))
+        result=optimization.analysis(db,1,sid,importance=True)
+        self.assertEqual(result['count'],12)
+        self.assertEqual(set(result['importance']),{'learning_rate','lora_rank'})
+        self.assertAlmostEqual(sum(result['importance'].values()),1)
+
     def test_pause_study_holds_queued_trial_and_resumes(self):
         db=self.db
         sid=optimization.create(db,1,1,'pause',self.data)
