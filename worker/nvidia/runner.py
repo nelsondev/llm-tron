@@ -112,7 +112,7 @@ def retry_post(path, value, max_elapsed=120):
 def heartbeat():
     from device import gpu_cards
     backend, cards = gpu_cards()
-    response=retry_post('/api/v1/worker/heartbeat', {'name': NAME, 'details': {'gpus': cards, 'backend': backend, 'training_supported': bool(cards), 'capabilities':['inference_tasks_v1','dynamic_model_v1','advanced_training_v1','auto_training_v1','auto_sequence_v1','attention_backend_v1','adapter_regularization_v1','pause_training_v1'], 'max_seq_length':3072}})
+    response=retry_post('/api/v1/worker/heartbeat', {'name': NAME, 'details': {'gpus': cards, 'backend': backend, 'training_supported': bool(cards), 'capabilities':['inference_tasks_v1','evaluation_comparison_v1','dynamic_model_v1','advanced_training_v1','auto_training_v1','auto_sequence_v1','attention_backend_v1','adapter_regularization_v1','pause_training_v1'], 'max_seq_length':3072}})
     cleanup_attempts(response.get('cleanup_attempts', []))
     cleanup_tasks(response.get('cleanup_tasks', []))
     return cards
@@ -433,7 +433,7 @@ def main():
             if job:
                 execute(job)
             else:
-                task=post('/api/v1/worker/tasks/claim',{})['task']
+                task=post('/api/v1/worker/tasks/claim',{'capabilities':['evaluation_comparison_v1']})['task']
                 if task:
                     task_active.write_text(json.dumps({'id':task['id'],'lease':task['lease']})); task_active.chmod(0o600)
                     directory=WORK / 'tasks' / str(task['id']);directory.mkdir(parents=True,exist_ok=False)

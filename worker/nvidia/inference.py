@@ -3,6 +3,25 @@ import json, sys
 from pathlib import Path
 
 
+def evaluate_examples(payload, model, generate):
+    examples=[]
+    compare=bool(payload.get('compare_base'))
+    if compare and not payload.get('adapter_path'): raise ValueError('A comparison requires an adapter')
+    total=len(payload['examples'])*(2 if compare else 1)
+    for index,item in enumerate(payload['examples'],1):
+        if compare:
+            with model.disable_adapter(): base=generate(item['input'])
+            base['metrics']={'exact_match':base['output'].strip()==item['output'].strip()}
+            print('LLM_TRON_PROGRESS '+json.dumps({'completed':index*2-1,'total':total,'phase':'base'}),flush=True)
+        value=generate(item['input']); metrics={'exact_match':value['output'].strip()==item['output'].strip()}; value.update(example_id=item['id'],input=item['input'],reference=item['output'],metrics=metrics); examples.append(value)
+        if compare: value['base']=base
+        print('LLM_TRON_PROGRESS '+json.dumps({'completed':index*(2 if compare else 1),'total':total,'phase':'adapter' if compare else 'base'}),flush=True)
+    summary={'examples':len(examples),'exact_match':sum(v['metrics']['exact_match'] for v in examples)}
+    result={'split':'validation','version_id':payload['version_id'],'aggregate':summary,'examples':examples}
+    if compare: result['base_aggregate']={'examples':len(examples),'exact_match':sum(v['base']['metrics']['exact_match'] for v in examples)}
+    return result
+
+
 def main(job_path, result_path):
     import torch
     from device import device_name, peak_memory, model_dtype
@@ -27,12 +46,7 @@ def main(job_path, result_path):
         p['system_prompt']=''; result={'probe':generate('Reply with a short greeting.'),'gpu_memory_bytes':peak_memory()}
     elif kind=='playground': result=generate(p['input'])
     elif kind=='evaluation':
-        examples=[]
-        for index,item in enumerate(p['examples'],1):
-            value=generate(item['input']); metrics={'exact_match':value['output'].strip()==item['output'].strip()}; value.update(example_id=item['id'],input=item['input'],reference=item['output'],metrics=metrics); examples.append(value)
-            print('LLM_TRON_PROGRESS '+json.dumps({'completed':index,'total':len(p['examples'])}),flush=True)
-        summary={'examples':len(examples),'exact_match':sum(v['metrics']['exact_match'] for v in examples)}
-        result={'split':'validation','version_id':p['version_id'],'aggregate':summary,'examples':examples}
+        result=evaluate_examples(p,model,generate)
     else: raise ValueError('Unknown task')
     Path(result_path).write_text(json.dumps(result,ensure_ascii=False))
 

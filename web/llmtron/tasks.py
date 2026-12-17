@@ -24,7 +24,7 @@ def next_task_id(db):
     return db.execute('SELECT value FROM task_counter WHERE id=1').fetchone()[0]
 
 
-def claim(db):
+def claim(db, capabilities=None):
     db.execute('BEGIN IMMEDIATE')
     stale=db.execute("SELECT kind,payload FROM worker_tasks WHERE state IN ('running','cancelling') AND updated_at < datetime('now','-5 minutes')").fetchall()
     for row in stale:
@@ -35,7 +35,9 @@ def claim(db):
         return None
     from . import jobs
     if jobs.queue_paused(db): return None
-    row = db.execute("SELECT * FROM worker_tasks WHERE state='queued' AND deleted_at IS NULL ORDER BY id LIMIT 1").fetchone()
+    capabilities = capabilities or []
+    row = next((item for item in db.execute("SELECT * FROM worker_tasks WHERE state='queued' AND deleted_at IS NULL ORDER BY id")
+                if not json.loads(item['payload']).get('compare_base') or 'evaluation_comparison_v1' in capabilities), None)
     if row is None:
         return None
     lease = secrets.token_urlsafe(32)
@@ -66,11 +68,14 @@ def update(db, task_id, lease, state, result=None, error='', progress=None):
         state = 'cancelled'
     if state not in ('completed','failed','interrupted','cancelled') or not isinstance(error,str) or len(error)>4000:
         raise ValueError('Invalid task status')
+    payload=json.loads(row['payload'])
+    if state == 'completed' and payload.get('compare_base'):
+        if not isinstance(result,dict) or not isinstance(result.get('base_aggregate'),dict) or not isinstance(result.get('examples'),list) or len(result['examples']) != len(payload['examples']) or any(not isinstance(item,dict) or not isinstance(item.get('base'),dict) for item in result['examples']):
+            raise ValueError('Evaluation comparison is incomplete')
     encoded = canonical(result) if result is not None else None
     if encoded and len(encoded.encode())>4*1024*1024:
         raise ValueError('Task result exceeds size limit')
     db.execute('UPDATE worker_tasks SET state=?,result=?,error=?,updated_at=CURRENT_TIMESTAMP WHERE id=?',(state,encoded,error,task_id))
-    payload=json.loads(row['payload'])
     if row['kind']=='model_check':
         db.execute('UPDATE model_catalog SET status=?,detail=? WHERE id=?',( 'verified' if state=='completed' else 'failed',error or ('GPU inference check passed' if state=='completed' else 'Model check did not complete'),payload['catalog_id']))
     return state

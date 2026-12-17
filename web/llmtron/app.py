@@ -64,7 +64,8 @@ def task_card_summary(row):
     aggregate=result.get('aggregate') if isinstance(result.get('aggregate'),dict) else {}
     examples=result.get('examples') if isinstance(result.get('examples'),list) else []
     texts=[x for x in examples if isinstance(x,dict) and isinstance(x.get('output'),str) and isinstance(x.get('reference'),str) and isinstance(x.get('metrics'),dict) and 'exact_match' in x['metrics']]
-    return {'payload':{k:payload[k] for k in ('version_id','samples','model') if k in payload},'result':{'version_id':result.get('version_id')},'examples':aggregate.get('examples',len(examples) or None),'exact':aggregate.get('exact_match'),'ignoreCase':sum(x['output'].strip().lower()==x['reference'].strip().lower() for x in texts) if texts and len(texts)==len(examples) else None}
+    base=result.get('base_aggregate') if isinstance(result.get('base_aggregate'),dict) else {}
+    return {'payload':{k:payload[k] for k in ('version_id','samples','model') if k in payload},'result':{'version_id':result.get('version_id')},'examples':aggregate.get('examples',len(examples) or None),'exact':aggregate.get('exact_match'),'baseExact':base.get('exact_match'),'ignoreCase':sum(x['output'].strip().lower()==x['reference'].strip().lower() for x in texts) if texts and len(texts)==len(examples) else None}
 
 
 def example_metrics(db, project_id, include_ids=False):
@@ -97,6 +98,7 @@ def task_with_adapter(db, row, *, include_payload=False):
     value['model']=payload.get('model')
     value['adapter_attempt_id']=attempt if type(attempt) is int else None
     value['adapter_name']=payload.get('adapter_name'); value['adapter_run_id']=payload.get('adapter_run_id')
+    value['compare_base']=payload.get('compare_base') is True
     value['adapter_available']=None
     if value['adapter_attempt_id'] is not None:
         run=db.execute("""SELECT r.id,r.name,
@@ -227,7 +229,9 @@ def handler_for(db_path):
                         return self.send_json(503, {'error':'Worker disabled'})
                     jobs.install(db); tasks.install(db); db.commit()
                     if path == '/api/v1/worker/tasks/claim' and method == 'POST':
-                        self.read_json(); task = tasks.claim(db); db.commit()
+                        claim=self.read_json(); capabilities=claim.get('capabilities',[])
+                        if not isinstance(capabilities,list) or len(capabilities)>16 or any(not isinstance(c,str) or len(c)>80 for c in capabilities): raise ValueError('Invalid worker capabilities')
+                        task = tasks.claim(db,capabilities); db.commit()
                         if task and task['payload'].get('adapter_attempt_id'):
                             attempt = task['payload']['adapter_attempt_id']
                             files = {}
@@ -289,7 +293,8 @@ def handler_for(db_path):
                         old_payload=json.loads(original['payload']); adapter_id=old_payload.get('adapter_attempt_id')
                         if adapter_id and not all(db.execute('SELECT 1 FROM job_artifacts WHERE attempt_id=? AND name=?',(adapter_id,'adapter/'+filename)).fetchone() for filename in ('adapter_config.json','adapter_model.safetensors')):
                             raise ValueError('This adapter was removed; choose another adapter for a new evaluation')
-                        cur=db.execute("INSERT INTO worker_tasks(id,project_id,kind,payload) VALUES (?,?,'evaluation',?)",(tasks.next_task_id(db),pid,original['payload']))
+                        if adapter_id: old_payload['compare_base']=True
+                        cur=db.execute("INSERT INTO worker_tasks(id,project_id,kind,payload) VALUES (?,?,'evaluation',?)",(tasks.next_task_id(db),pid,canonical(old_payload)))
                         db.commit(); return self.send_json(201,{'id':cur.lastrowid,'state':'queued'})
                     if tid and (method=='DELETE' or (method=='POST' and cancel)):
                         db.commit();db.execute('BEGIN IMMEDIATE')
@@ -357,6 +362,7 @@ def handler_for(db_path):
                                 raise ValueError('A complete integrity-checked adapter is required')
                         payload['adapter_attempt_id']=attempt['id']
                         payload['adapter_run_id']=run['id']; payload['adapter_name']=run['name']
+                        if kind=='evaluation': payload['compare_base']=True
                     if kind=='playground':
                         text=data.get('input')
                         if not isinstance(text,str) or not 1<=len(text.strip())<=50000: raise ValueError('Enter input text')
