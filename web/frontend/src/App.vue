@@ -403,7 +403,7 @@ function date(value) { return value ? new Date(value.replace(' ', 'T') + 'Z').to
 
 
     </div>
-    <div class="sidebar-terminal"><WorkerConsole :worker="capabilities.worker || {}" :progress="activityProgress" compact/><button type="button" class="mt-3 w-full rounded-lg border border-line px-3 py-2 text-xs text-[#c6bfcd] hover:text-white" :disabled="busy" @click="toggleQueue">{{ capabilities.worker?.queue_paused ? 'Resume queue' : 'Pause queue after current job' }}</button></div>
+    <div class="sidebar-terminal"><WorkerConsole :worker="capabilities.worker || {}" :progress="activityProgress" :queue-busy="busy" compact @toggle-queue="toggleQueue"/></div>
     <div class="border-t border-[#35433b] bg-[#17151d] px-3 pt-2 pb-[max(0.75rem,env(safe-area-inset-bottom))]"><div class="flex items-center gap-3 rounded-xl px-2 py-2"><div class="min-w-0 flex-1"><p class="truncate text-xs font-semibold text-[#e3dbea]">{{ auth?.user?.username }}</p><p class="mt-0.5 text-[11px] capitalize text-[#92899f]">{{ auth?.user?.role }}</p></div><button type="button" class="icon-control" title="Settings" aria-label="Settings" @click="mobileNav=false;openSettings()"><Settings2 class="h-4 w-4"/></button><UiButton variant="icon" title="Sign out" aria-label="Sign out" @click="signOut"><SignOut class="h-4 w-4"/></UiButton></div></div>
   </aside>
   <div class="min-w-0 flex-1 lg:ml-[236px]">
