@@ -36,6 +36,8 @@ def database(path):
         CREATE TABLE IF NOT EXISTS heldout_examples (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id), source_id TEXT NOT NULL, input TEXT NOT NULL, source_record TEXT NOT NULL, human_output TEXT, reviewer TEXT, reviewed_at TEXT, UNIQUE(project_id,source_id));
         CREATE TABLE IF NOT EXISTS runs (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id), version_id INTEGER NOT NULL REFERENCES versions(id), name TEXT NOT NULL, base_model TEXT NOT NULL, config TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);
     ''')
+    db.execute('CREATE INDEX IF NOT EXISTS examples_project_order ON examples(project_id,id)')
+    db.execute('CREATE INDEX IF NOT EXISTS versions_project_order ON versions(project_id,id)')
     if 'icon' not in {r['name'] for r in db.execute('PRAGMA table_info(projects)')}:
         db.execute("ALTER TABLE projects ADD COLUMN icon TEXT NOT NULL DEFAULT 'cube'")
     if 'deleted_at' not in {r['name'] for r in db.execute('PRAGMA table_info(projects)')}:
@@ -142,14 +144,53 @@ def import_examples(db, project_id, data):
             raise ValueError(f'Line {line_no}: {exc}') from exc
     if not records or len(records) > 10000:
         raise ValueError('Import must contain 1 to 10000 examples')
-    cur = db.execute('INSERT INTO imports (project_id,filename,content,sha256) VALUES (?,?,?,?)', (project_id, filename, content, digest(content)))
-    for row, split, item in records:
-        example = db.execute('INSERT INTO examples (project_id,import_id,input,output,label_origin,review_state,group_key) VALUES (?,?,?,?,?,?,?)', (project_id, cur.lastrowid, *row))
-        if split:
-            provenance = item.get('provenance')
-            source_id = item.get('id') or (provenance.get('id') if isinstance(provenance, dict) else None) or example.lastrowid
-            db.execute('INSERT INTO example_sources(example_id,source_id,original_split,source_record) VALUES (?,?,?,?)', (example.lastrowid, str(source_id), split, canonical(item)))
-    return {'import_id': cur.lastrowid, 'count': len(records), 'sha256': digest(content)}
+    skip=data.get('skip_duplicates',False); preview=data.get('preview',False)
+    if type(skip) is not bool or type(preview) is not bool:
+        raise ValueError('Invalid duplicate-check options')
+    # Compare only exact text and identical split/review/group metadata. Inputs
+    # with different targets or provenance-relevant metadata remain available
+    # for review, including conflicting train/validation/test assignments.
+    incoming={row[0] for row,_,_ in records}
+    known={}
+    def source_signature(item):
+        if not isinstance(item,dict): return ''
+        fields={'input','output','prompt','completion','messages','split','label_origin','review_state','group_key'}
+        value={key:item[key] for key in item if key not in fields}
+        return canonical(value) if value else ''
+    for existing in db.execute("""SELECT e.input,e.output,e.label_origin,e.review_state,e.group_key,COALESCE(s.original_split,'') AS split,s.source_record
+        FROM examples e LEFT JOIN example_sources s ON s.example_id=e.id WHERE e.project_id=?""",(project_id,)):
+        if existing['input'] in incoming:
+            try: source=json.loads(existing['source_record']) if existing['source_record'] else {}
+            except (ValueError,TypeError): source={}
+            signature=(existing['output'],existing['label_origin'],existing['review_state'],existing['group_key'],existing['split'],source_signature(source))
+            known.setdefault(existing['input'],set()).add(signature)
+    accepted=[]; duplicates=conflicts=0
+    for row,split,item in records:
+        signature=(row[1],row[2],row[3],row[4],split,source_signature(item))
+        previous=known.setdefault(row[0],set())
+        if signature in previous:
+            duplicates+=1
+            if skip: continue
+        elif previous:
+            conflicts+=1
+        previous.add(signature)
+        accepted.append((row,split,item))
+    result={'count':len(accepted),'total':len(records),'duplicates':duplicates,'skipped':duplicates if skip else 0,'conflicts':conflicts,'sha256':digest(content)}
+    if preview:
+        result['preview']=True
+        return result
+    if not accepted:
+        result['import_id']=None
+        return result
+    cur=db.execute('INSERT INTO imports (project_id,filename,content,sha256) VALUES (?,?,?,?)',(project_id,filename,content,result['sha256']))
+    for row,split,item in accepted:
+        example=db.execute('INSERT INTO examples (project_id,import_id,input,output,label_origin,review_state,group_key) VALUES (?,?,?,?,?,?,?)',(project_id,cur.lastrowid,*row))
+        if split or source_signature(item):
+            provenance=item.get('provenance')
+            source_id=item.get('id') or item.get('source_id') or (provenance.get('id') if isinstance(provenance,dict) else None) or example.lastrowid
+            db.execute('INSERT INTO example_sources(example_id,source_id,original_split,source_record) VALUES (?,?,?,?)',(example.lastrowid,str(source_id),split,canonical(item)))
+    result['import_id']=cur.lastrowid
+    return result
 
 
 def create_version(db, project_id, data):

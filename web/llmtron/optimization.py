@@ -23,6 +23,7 @@ def install(db):
         study_id INTEGER NOT NULL REFERENCES optimization_studies(id), number INTEGER NOT NULL,
         run_id INTEGER NOT NULL UNIQUE REFERENCES runs(id), params TEXT NOT NULL,
         PRIMARY KEY(study_id,number))''')
+    db.execute('CREATE INDEX IF NOT EXISTS optimization_studies_project_order ON optimization_studies(project_id,id DESC)')
     if 'pruned_at_step' not in {r['name'] for r in db.execute('PRAGMA table_info(optimization_trials)')}:
         db.execute('ALTER TABLE optimization_trials ADD COLUMN pruned_at_step INTEGER')
     columns={r['name'] for r in db.execute('PRAGMA table_info(optimization_studies)')}
@@ -97,6 +98,42 @@ def details(db, project_id, study_id):
         trial['has_weights']=bool(attempt and db.execute("SELECT 1 FROM job_artifacts WHERE attempt_id=? AND (name LIKE 'adapter/%' OR name LIKE 'checkpoint-%/%') LIMIT 1",(attempt['id'],)).fetchone())
         trials.append(trial)
     return {'study': value, 'trials': trials}
+
+
+def list_summary(db, project_id, study_id):
+    """Small card summary; trial details and artifacts are loaded on demand."""
+    study=db.execute('SELECT * FROM optimization_studies WHERE id=? AND project_id=? AND deleted_at IS NULL',(study_id,project_id)).fetchone()
+    if not study: raise LookupError('Optimization study not found')
+    value=dict(study); value['search_space']=json.loads(value['search_space'])
+    # One compact query per study. The existing partial validation index
+    # makes each correlated lookup read checkpoints rather than step logs.
+    trials=db.execute("""SELECT t.number,t.pruned_at_step,r.status,r.pause_requested,r.pause_acknowledged,
+        CASE WHEN r.status='completed' THEN
+          CASE WHEN json_extract(r.config,'$.checkpoint_policy')='best_latest' THEN
+            (SELECT MIN(json_extract(e.message,'$.validation_loss')) FROM job_events e
+             WHERE e.attempt_id=a.id AND e.kind='log' AND instr(e.message, '"validation_loss"')>0
+             AND CASE WHEN json_valid(e.message) THEN json_type(e.message,'$.validation_loss') IN ('integer','real') ELSE 0 END)
+          ELSE
+            (SELECT json_extract(e.message,'$.validation_loss') FROM job_events e
+             WHERE e.attempt_id=a.id AND e.kind='log' AND instr(e.message, '"validation_loss"')>0
+             AND CASE WHEN json_valid(e.message) THEN json_type(e.message,'$.validation_loss') IN ('integer','real') ELSE 0 END ORDER BY e.id DESC LIMIT 1)
+          END
+        END AS validation_loss
+        FROM optimization_trials t JOIN runs r ON r.id=t.run_id
+        LEFT JOIN job_attempts a ON a.id=(SELECT MAX(a2.id) FROM job_attempts a2 WHERE a2.run_id=r.id)
+        WHERE t.study_id=? ORDER BY t.number""",(study_id,)).fetchall()
+    completed=pruned=finished=0; best=None; current=None
+    for row in trials:
+        status=row['status']; is_pruned=row['pruned_at_step'] is not None and status in ('cancelled','cancelling')
+        if status in ('completed','failed','cancelled','interrupted'): finished+=1
+        if is_pruned and status=='cancelled': pruned+=1
+        if status=='completed':
+            completed+=1
+            loss=row['validation_loss']
+            if type(loss) in (int,float) and math.isfinite(loss) and (best is None or loss<best): best=loss
+        if current is None and status in ('queued','preparing','running','cancelling'):
+            current={'number':row['number'],'display_status':'pruning' if is_pruned else status,'pause_requested':row['pause_requested'],'pause_acknowledged':row['pause_acknowledged']}
+    return {'study':value,'summary':{'total':len(trials),'completed':completed,'pruned':pruned,'finished':finished,'best_loss':best,'active':current}}
 
 
 def prune_adapters(db, project_id, study_id):

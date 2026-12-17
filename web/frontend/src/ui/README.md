@@ -11,6 +11,7 @@ Use these components for recurring workspace patterns so spacing and behavior st
 - `MenuItem` and `MenuInfo` provide consistent submenu items and metadata. `PopoverMenu` handles positioning, dismissal, and the trigger.
 - `StandardDialog` provides the dialog shell and its named, pinned `actions` slot. `SidebarDropdown` provides the shared sidebar section.
 - `UiAccordion` provides the shared disclosure box and emits its native toggle event; `HelpPopover` provides a positioned, dismissible explanation. Use `SettingField` for aligned labels, controls and help in settings forms.
+- `PaginationControls` provides the shared previous/next controls for paged workspace lists.
 - `StepProgress` provides the setup progress bar and optional step labels. Project icon names and their Heroicons components are mapped in `../project-icons.js`; keep that list consistent with the server allowlist.
 
 Keep data fetching, validation, navigation, and action handlers in the feature components. These primitives intentionally retain native element semantics and accept normal attributes and events.

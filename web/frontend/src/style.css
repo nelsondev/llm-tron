@@ -635,3 +635,5 @@ input[type=checkbox], input[type=radio], input[type=range] { accent-color:var(--
 .worker-console__queue:hover, .worker-console__queue:focus-visible, .worker-console__queue--paused { color:#8ed2fa; }
 .worker-console__queue:focus-visible { outline:2px solid #8ed2fa; outline-offset:1px; }
 .worker-console__queue:disabled { opacity:.45; cursor:wait; }
+.pagination-controls { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:.75rem; padding:1rem 0; color:#aaa3b3; font-size:.75rem; }
+.import-check { padding:.8rem; border:1px solid #3b5363; border-radius:.55rem; background:#1b2934; color:#c4deec; font-size:.75rem; line-height:1.5; }

@@ -6,6 +6,13 @@ from llmtron.jobs import install, queue_run, claim_next, update_attempt, cancel_
 
 
 class JobsTest(unittest.TestCase):
+    def test_repeated_schema_checks_do_not_open_a_write_transaction(self):
+        from llmtron import tasks, optimization
+        with tempfile.TemporaryDirectory() as tmp, database(Path(tmp)/'test.db') as db:
+            install(db); tasks.install(db); optimization.install(db); db.commit()
+            install(db); tasks.install(db); optimization.install(db)
+            self.assertFalse(db.in_transaction)
+
     def test_claim_is_single_and_excludes_held_out_test(self):
         with tempfile.TemporaryDirectory() as tmp, database(Path(tmp) / 'test.db') as db:
             install(db)

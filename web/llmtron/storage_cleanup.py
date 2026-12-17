@@ -62,6 +62,57 @@ def remove_runs(db, run_ids):
     return attempts
 
 
+def remove_project(db, project_id):
+    """Permanently remove one project's records, queueing durable file cleanup.
+
+    Caller holds a write transaction and has installed jobs, tasks and studies.
+    Shared models, accounts, other projects and their artifacts are not removed.
+    """
+    install(db)
+    project_id=int(project_id)
+    if not db.execute('SELECT 1 FROM projects WHERE id=? AND deleted_at IS NULL',(project_id,)).fetchone():
+        raise LookupError('Project not found')
+    if db.execute("SELECT 1 FROM runs WHERE project_id=? AND status IN ('queued','preparing','running','cancelling')",(project_id,)).fetchone() or db.execute("SELECT 1 FROM worker_tasks WHERE project_id=? AND state IN ('queued','running','cancelling')",(project_id,)).fetchone():
+        raise ValueError('Cancel or finish active and queued work before deleting this project')
+    if db.execute("SELECT 1 FROM optimization_studies WHERE project_id=? AND state IN ('running','paused') AND deleted_at IS NULL",(project_id,)).fetchone():
+        raise ValueError('Cancel active or paused studies before deleting this project')
+    if db.execute('SELECT 1 FROM runs WHERE project_id<>? AND version_id IN (SELECT id FROM versions WHERE project_id=?)',(project_id,project_id)).fetchone():
+        raise ValueError('A dataset version is used by another project')
+    if db.execute('''SELECT 1 FROM optimization_studies s WHERE s.project_id<>? AND s.source_run_id IN (SELECT id FROM runs WHERE project_id=?)
+        UNION ALL SELECT 1 FROM optimization_trials t JOIN optimization_studies s ON s.id=t.study_id JOIN runs r ON r.id=t.run_id WHERE (s.project_id=? AND r.project_id<>?) OR (s.project_id<>? AND r.project_id=?) LIMIT 1''',(project_id,project_id,project_id,project_id,project_id,project_id)).fetchone():
+        raise ValueError('A training study references another project')
+    attempt_ids={r['id'] for r in db.execute('SELECT a.id FROM job_attempts a JOIN runs r ON r.id=a.run_id WHERE r.project_id=?',(project_id,))}
+    if attempt_ids:
+        for task in db.execute('SELECT payload FROM worker_tasks WHERE project_id IS NULL OR project_id<>?',(project_id,)):
+            try: attempt=json.loads(task['payload']).get('adapter_attempt_id')
+            except (ValueError,TypeError,AttributeError): continue
+            if attempt in attempt_ids: raise ValueError('An evaluation in another project uses an adapter from this project')
+    task_ids=[r['id'] for r in db.execute('SELECT id FROM worker_tasks WHERE project_id=?',(project_id,))]
+    if task_ids:
+        db.execute('UPDATE task_counter SET value=MAX(value,?) WHERE id=1',(max(task_ids),))
+        db.executemany('INSERT OR IGNORE INTO task_cleanup_queue(task_id) VALUES (?)',[(task,) for task in task_ids])
+        db.execute('DELETE FROM worker_tasks WHERE project_id=?',(project_id,))
+    db.execute('DELETE FROM optimization_trials WHERE study_id IN (SELECT id FROM optimization_studies WHERE project_id=?)',(project_id,))
+    db.execute('DELETE FROM optimization_studies WHERE project_id=?',(project_id,))
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='sweeps'").fetchone():
+        if db.execute('''SELECT 1 FROM sweeps s WHERE s.project_id<>? AND s.source_run_id IN (SELECT id FROM runs WHERE project_id=?)
+            UNION ALL SELECT 1 FROM sweep_runs sr JOIN sweeps s ON s.id=sr.sweep_id JOIN runs r ON r.id=sr.run_id WHERE (s.project_id=? AND r.project_id<>?) OR (s.project_id<>? AND r.project_id=?) LIMIT 1''',(project_id,project_id,project_id,project_id,project_id,project_id)).fetchone():
+            raise ValueError('A legacy sweep references another project')
+        db.execute('DELETE FROM sweep_runs WHERE sweep_id IN (SELECT id FROM sweeps WHERE project_id=?)',(project_id,))
+        db.execute('DELETE FROM sweeps WHERE project_id=?',(project_id,))
+    run_ids=[r['id'] for r in db.execute('SELECT id FROM runs WHERE project_id=?',(project_id,))]
+    for offset in range(0,len(run_ids),200):
+        remove_runs(db,run_ids[offset:offset+200])
+    db.execute('DELETE FROM version_examples WHERE version_id IN (SELECT id FROM versions WHERE project_id=?)',(project_id,))
+    db.execute('DELETE FROM versions WHERE project_id=?',(project_id,))
+    db.execute('DELETE FROM example_sources WHERE example_id IN (SELECT id FROM examples WHERE project_id=?)',(project_id,))
+    db.execute('DELETE FROM examples WHERE project_id=?',(project_id,))
+    for table in ('imports','project_context','project_prompts','heldout_examples'):
+        db.execute('DELETE FROM '+table+' WHERE project_id=?',(project_id,))
+    db.execute('DELETE FROM projects WHERE id=?',(project_id,))
+    return {'runs':len(run_ids),'tasks':len(task_ids)}
+
+
 def clean_web(db, data_dir):
     install(db)
     root=Path(data_dir)/'artifacts'

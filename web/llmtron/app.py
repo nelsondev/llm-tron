@@ -6,6 +6,7 @@ import os
 import mimetypes
 import re
 import statistics
+import math
 from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -24,6 +25,46 @@ STATIC = Path(os.environ.get('LLM_TRON_STATIC_DIR', ROOT / 'static'))
 MAX_BODY = 8 * 1024 * 1024
 MAX_ARTIFACT = 16 * 1024 * 1024
 MAX_ARTIFACT_BODY = 24 * 1024 * 1024
+
+
+def pagination(query):
+    """Opt-in pagination; legacy callers without a page retain their response."""
+    if 'page' not in query:
+        return None
+    try:
+        page=int(query['page'][0]); size=int(query.get('page_size',['20'])[0])
+    except (ValueError,TypeError,IndexError):
+        raise ValueError('Invalid pagination')
+    if page < 1 or not 1 <= size <= 100:
+        raise ValueError('Invalid pagination')
+    return page,size
+
+
+def run_card_summary(db, run_id):
+    rows=db.execute('SELECT e.message FROM job_events e JOIN job_attempts a ON a.id=e.attempt_id WHERE a.run_id=? ORDER BY e.id DESC LIMIT 200',(run_id,)).fetchall()
+    validation=last_loss=last_step=None
+    for row in rows:
+        try:
+            event=json.loads(row['message'])
+            if not isinstance(event,dict): continue
+            if validation is None and type(event.get('validation_loss')) in (int,float) and math.isfinite(event['validation_loss']): validation=event['validation_loss']
+            if last_loss is None and type(event.get('loss')) in (int,float) and type(event.get('step')) in (int,float) and math.isfinite(event['loss']) and math.isfinite(event['step']): last_loss,last_step=event['loss'],event['step']
+            if validation is not None and last_loss is not None: break
+        except (ValueError,TypeError): pass
+    return {'validationLoss':validation,'lastLoss':last_loss,'lastStep':last_step}
+
+
+def task_card_summary(row):
+    try: payload=json.loads(row['payload'] or '{}')
+    except (ValueError,TypeError): payload={}
+    try: result=json.loads(row['result'] or '{}')
+    except (ValueError,TypeError): result={}
+    if not isinstance(payload,dict): payload={}
+    if not isinstance(result,dict): result={}
+    aggregate=result.get('aggregate') if isinstance(result.get('aggregate'),dict) else {}
+    examples=result.get('examples') if isinstance(result.get('examples'),list) else []
+    texts=[x for x in examples if isinstance(x,dict) and isinstance(x.get('output'),str) and isinstance(x.get('reference'),str) and isinstance(x.get('metrics'),dict) and 'exact_match' in x['metrics']]
+    return {'payload':{k:payload[k] for k in ('version_id','samples','model') if k in payload},'result':{'version_id':result.get('version_id')},'examples':aggregate.get('examples',len(examples) or None),'exact':aggregate.get('exact_match'),'ignoreCase':sum(x['output'].strip().lower()==x['reference'].strip().lower() for x in texts) if texts and len(texts)==len(examples) else None}
 
 
 def example_metrics(db, project_id, include_ids=False):
@@ -268,9 +309,20 @@ def handler_for(db_path):
                         if tid:
                             row=db.execute('SELECT * FROM worker_tasks WHERE id=? AND project_id=? AND deleted_at IS NULL',(tid,pid)).fetchone()
                             if not row: raise LookupError('Task not found')
+                            if parse_qs(parsed.query).get('summary') == ['1']:
+                                return self.send_json(200,{'summary':task_card_summary(row)})
                             return self.send_json(200,task_with_adapter(db,row,include_payload=True))
-                        rows=db.execute('SELECT id,kind,state,error,progress,payload,created_at,updated_at FROM worker_tasks WHERE project_id=? AND deleted_at IS NULL ORDER BY id DESC LIMIT 100',(pid,)).fetchall()
-                        return self.send_json(200,{'tasks':[task_with_adapter(db,r) for r in rows]})
+                        query=parse_qs(parsed.query); paging=pagination(query)
+                        kind=query.get('kind',[''])[0]
+                        if kind not in ('','evaluation','playground'): raise ValueError('Invalid task kind')
+                        where='project_id=? AND deleted_at IS NULL'+(' AND kind=?' if kind else '')
+                        args=(pid,kind) if kind else (pid,)
+                        total=db.execute('SELECT count(*) FROM worker_tasks WHERE '+where,args).fetchone()[0] if paging else None
+                        page,size=paging if paging else (1,100)
+                        rows=db.execute('SELECT id,kind,state,error,progress,payload,created_at,updated_at FROM worker_tasks WHERE '+where+' ORDER BY id DESC LIMIT ? OFFSET ?',(*args,size,(page-1)*size)).fetchall()
+                        result={'tasks':[task_with_adapter(db,r) for r in rows]}
+                        if paging: result.update(total=total,page=page,page_size=size)
+                        return self.send_json(200,result)
                     data=self.read_json(); db.commit(); db.execute('BEGIN IMMEDIATE')
                     kind=data.get('kind'); model_id=data.get('model_id'); run_id=data.get('run_id')
                     if kind not in ('playground','evaluation'): raise ValueError('Invalid task type')
@@ -450,8 +502,18 @@ def handler_for(db_path):
                     pid, sid, action = match_study.groups()
                     require_project(db, pid); optimization.install(db)
                     if method == 'GET' and not sid:
-                        rows = db.execute('SELECT id FROM optimization_studies WHERE project_id=? AND deleted_at IS NULL ORDER BY id DESC', (pid,)).fetchall()
-                        return self.send_json(200, {'studies': [optimization.details(db, pid, row['id']) for row in rows]})
+                        paging=pagination(parse_qs(parsed.query))
+                        sql='SELECT id FROM optimization_studies WHERE project_id=? AND deleted_at IS NULL ORDER BY id DESC'; args=[pid]
+                        if paging:
+                            page,size=paging; total=db.execute('SELECT count(*) FROM optimization_studies WHERE project_id=? AND deleted_at IS NULL',(pid,)).fetchone()[0]
+                            sql+=' LIMIT ? OFFSET ?'; args.extend([size,(page-1)*size])
+                        rows=db.execute(sql,args).fetchall()
+                        summarize=parse_qs(parsed.query).get('summary') == ['1']
+                        if summarize: jobs.install(db)
+                        render=optimization.list_summary if summarize else optimization.details
+                        result={'studies':[render(db,pid,row['id']) for row in rows]}
+                        if paging: result.update(total=total,page=page,page_size=size)
+                        return self.send_json(200,result)
                     if method == 'GET' and sid and not action:
                         return self.send_json(200, optimization.details(db, pid, sid))
                     if method == 'POST' and sid and action:
@@ -685,7 +747,16 @@ def handler_for(db_path):
                     if method == 'GET':
                         return self.send_json(200, dict(require_project(db, pid)))
                     if method == 'DELETE':
-                        jobs.install(db); tasks.install(db); db.commit(); db.execute('BEGIN IMMEDIATE')
+                        jobs.install(db); tasks.install(db); optimization.install(db); db.commit(); db.execute('BEGIN IMMEDIATE')
+                        if parse_qs(parsed.query).get('permanent') == ['1']:
+                            removed=storage_cleanup.remove_project(db,pid); db.commit()
+                            # Bounded batches; remaining files are retried on worker heartbeat.
+                            for _ in range((removed['runs']+49)//50+1):
+                                before=db.execute('SELECT count(*) FROM run_cleanup_queue WHERE web_done=0').fetchone()[0]
+                                if not before: break
+                                storage_cleanup.clean_web(db,Path(db_path).parent); db.commit()
+                                if db.execute('SELECT count(*) FROM run_cleanup_queue WHERE web_done=0').fetchone()[0]>=before: break
+                            return self.send_json(200,{'ok':True,'permanent':True})
                         if db.execute("SELECT 1 FROM runs WHERE project_id=? AND status IN ('queued','preparing','running','cancelling')",(pid,)).fetchone() or db.execute("SELECT 1 FROM worker_tasks WHERE project_id=? AND state IN ('queued','running','cancelling')",(pid,)).fetchone():
                             raise ValueError('Wait for active or queued work to finish before deleting this project')
                         db.execute('UPDATE projects SET deleted_at=CURRENT_TIMESTAMP WHERE id=?',(pid,));db.commit()
@@ -797,9 +868,12 @@ def handler_for(db_path):
                         return self.send_json(200, dict(db.execute('SELECT * FROM examples WHERE id=?', (item_id,)).fetchone()))
                 if resource == 'imports' and not item_id:
                     if method == 'POST':
-                        result = import_examples(db, pid, self.read_json())
+                        data=self.read_json()
+                        if data.get('preview') is not True:
+                            db.commit(); db.execute('BEGIN IMMEDIATE')
+                        result=import_examples(db,pid,data)
                         db.commit()
-                        return self.send_json(201, result)
+                        return self.send_json(200 if data.get('preview') is True else 201,result)
                     if method == 'GET':
                         return self.send_json(200, {'imports': [dict(r) for r in db.execute('SELECT id,filename,sha256,created_at FROM imports WHERE project_id=? ORDER BY id DESC', (pid,))]})
                 if resource == 'versions':
@@ -829,6 +903,8 @@ def handler_for(db_path):
                     if run is None:
                         raise LookupError('Run not found')
                     jobs.install(db)
+                    if parse_qs(parsed.query).get('summary') == ['1']:
+                        return self.send_json(200,{'summary':run_card_summary(db,item_id)})
                     events = db.execute('SELECT e.id,e.kind,e.message,e.created_at FROM job_events e JOIN job_attempts a ON a.id=e.attempt_id WHERE a.run_id=? ORDER BY e.id DESC LIMIT 200', (item_id,)).fetchall()
                     artifacts = db.execute('SELECT f.id,f.name,f.size,f.sha256 FROM job_artifacts f JOIN job_attempts a ON a.id=f.attempt_id WHERE a.run_id=? ORDER BY f.id', (item_id,)).fetchall()
                     return self.send_json(200, {'run': dict(run), 'events': [dict(row) for row in reversed(events)], 'artifacts': [dict(row) for row in artifacts]})
@@ -843,12 +919,32 @@ def handler_for(db_path):
                 if resource == 'runs' and not item_id:
                     if method == 'GET':
                         optimization.install(db); jobs.install(db)
-                        rows = db.execute("""SELECT r.*, (SELECT ot.study_id FROM optimization_trials ot JOIN optimization_studies os ON os.id=ot.study_id WHERE ot.run_id=r.id AND os.deleted_at IS NULL LIMIT 1) AS optimization_id,
+                        query=parse_qs(parsed.query); paging=pagination(query)
+                        if query.get('choices') == ['adapters']:
+                            rows=db.execute("""SELECT r.id,r.name,r.base_model,r.status,1 AS adapter_available FROM runs r
+                                WHERE r.project_id=? AND r.deleted_at IS NULL AND r.status='completed' AND EXISTS(
+                                  SELECT 1 FROM job_attempts a WHERE a.id=(SELECT MAX(a2.id) FROM job_attempts a2 WHERE a2.run_id=r.id AND a2.state='completed')
+                                    AND EXISTS(SELECT 1 FROM job_artifacts f WHERE f.attempt_id=a.id AND f.name='adapter/adapter_config.json')
+                                    AND EXISTS(SELECT 1 FROM job_artifacts f WHERE f.attempt_id=a.id AND f.name='adapter/adapter_model.safetensors'))
+                                ORDER BY r.id DESC""",(pid,))
+                            return self.send_json(200,{'runs':[dict(row) for row in rows]})
+                        standalone=query.get('standalone') == ['1']
+                        compact=query.get('compact') == ['1']
+                        where="r.project_id=? AND r.deleted_at IS NULL" + (" AND NOT EXISTS (SELECT 1 FROM optimization_trials ot JOIN optimization_studies os ON os.id=ot.study_id WHERE ot.run_id=r.id AND os.deleted_at IS NULL)" if standalone else "")
+                        total=db.execute('SELECT count(*) FROM runs r WHERE '+where,(pid,)).fetchone()[0] if paging else None
+                        fields="r.*" if not compact else "r.id,r.project_id,r.version_id,r.name,r.base_model,r.status,r.created_at,r.pause_requested,r.pause_acknowledged,json_object('steps',json_extract(r.config,'$.steps'),'lora_rank',json_extract(r.config,'$.lora_rank'),'max_seq_length',json_extract(r.config,'$.max_seq_length')) AS config"
+                        sql="SELECT "+fields+""", (SELECT ot.study_id FROM optimization_trials ot JOIN optimization_studies os ON os.id=ot.study_id WHERE ot.run_id=r.id AND os.deleted_at IS NULL LIMIT 1) AS optimization_id,
                             EXISTS(SELECT 1 FROM job_attempts a WHERE a.id=(SELECT MAX(a2.id) FROM job_attempts a2 WHERE a2.run_id=r.id AND a2.state='completed') AND
                                 EXISTS(SELECT 1 FROM job_artifacts f WHERE f.attempt_id=a.id AND f.name='adapter/adapter_config.json') AND
                                 EXISTS(SELECT 1 FROM job_artifacts f WHERE f.attempt_id=a.id AND f.name='adapter/adapter_model.safetensors')) AS adapter_available
-                            FROM runs r WHERE r.project_id=? AND r.deleted_at IS NULL ORDER BY r.id DESC""", (pid,))
-                        return self.send_json(200, {'runs': [dict(r) for r in rows]})
+                            FROM runs r WHERE """+where+" ORDER BY r.id DESC"
+                        args=[pid]
+                        if paging:
+                            page,size=paging; sql+=' LIMIT ? OFFSET ?'; args.extend([size,(page-1)*size])
+                        rows=db.execute(sql,args)
+                        result={'runs':[dict(r) for r in rows]}
+                        if paging: result.update(total=total,page=page,page_size=size)
+                        return self.send_json(200,result)
                     if method == 'POST':
                         data = self.read_json()
                         jobs.install(db)

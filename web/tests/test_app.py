@@ -71,6 +71,123 @@ class ProjectAPITest(unittest.TestCase):
         self.assertEqual(self.request('GET',path)[1]['icon'],'cube')
         self.assertEqual(self.request('POST','/api/v1/projects',{'name':'Default','task_type':'text'})[1]['icon'],'cube')
 
+    def test_paginated_lists_and_compact_card_summaries(self):
+        from llmtron import optimization
+        _,project=self.request('POST','/api/v1/projects',{'name':'Pages','task_type':'text'})
+        pid=project['id']; base=f'/api/v1/projects/{pid}'
+        with database(Path(self.tmp.name)/'data.sqlite3') as db:
+            jobs.install(db); tasks.install(db); optimization.install(db)
+            db.execute("INSERT INTO versions(id,project_id,name,seed,sha256) VALUES (1,?,'v','1','hash')",(pid,))
+            for i in range(1,14):
+                db.execute("INSERT INTO runs(id,project_id,version_id,name,base_model,config,status) VALUES (?,?,1,?,'model',?,'completed')",(i,pid,f'run {i}',canonical({'checkpoint_policy':'best_latest'})))
+                db.execute("INSERT INTO job_attempts(id,run_id,lease_hash,state) VALUES (?,?,'hash','completed')",(i,i))
+                db.execute("INSERT INTO job_events(attempt_id,kind,message) VALUES (?,'log',?)",(i,canonical({'step':i,'loss':1.5,'validation_loss':.5})))
+            study=db.execute("INSERT INTO optimization_studies(project_id,source_run_id,name,search_space,trial_limit,state) VALUES (?,1,'study','{}',10,'completed')",(pid,)).lastrowid
+            db.execute("INSERT INTO optimization_trials(study_id,number,run_id,params) VALUES (?,1,13,'{}')",(study,))
+            for i in range(1,14):
+                payload=canonical({'model':'model','version_id':1,'examples':[{'input':'large','output':'x'}]})
+                result=canonical({'aggregate':{'examples':1,'exact_match':0},'examples':[{'input':'secret sample','output':'Hello','reference':'hello','metrics':{'exact_match':False}}]})
+                db.execute("INSERT INTO worker_tasks(id,project_id,kind,payload,state,result) VALUES (?,?,'evaluation',?,'completed',?)",(i,pid,payload,result))
+        status,first=self.request('GET',base+'/runs?page=1&page_size=5&standalone=1')
+        self.assertEqual(status,200);self.assertEqual((first['total'],len(first['runs'])),(12,5));self.assertNotIn(13,[r['id'] for r in first['runs']])
+        self.assertEqual(self.request('GET',base+'/runs?page=3&page_size=5&standalone=1')[1]['total'],12)
+        self.assertEqual(len(self.request('GET',base+'/runs')[1]['runs']),13)
+        slim=self.request('GET',base+'/runs?page=1&page_size=5&standalone=1&compact=1')[1]
+        self.assertEqual(len(slim['runs']),5);self.assertNotIn('checkpoint_policy',slim['runs'][0]['config'])
+        self.assertEqual(self.request('GET',base+'/runs?choices=adapters')[1]['runs'],[])
+        with database(Path(self.tmp.name)/'data.sqlite3') as db:
+            for name in ('adapter_config.json','adapter_model.safetensors'):
+                db.execute("INSERT INTO job_artifacts(attempt_id,name,sha256,size) VALUES (1,?,'hash',1)",('adapter/'+name,))
+        self.assertEqual([r['id'] for r in self.request('GET',base+'/runs?choices=adapters')[1]['runs']],[1])
+        compact=self.request('GET',base+'/runs/1?summary=1')[1]
+        self.assertEqual(compact,{'summary':{'validationLoss':.5,'lastLoss':1.5,'lastStep':1}})
+        listed=self.request('GET',base+'/tasks?kind=evaluation&page=2&page_size=5')[1]
+        self.assertEqual((listed['total'],len(listed['tasks'])),(13,5))
+        self.assertTrue(all('payload' not in task and 'result' not in task for task in listed['tasks']))
+        summary=self.request('GET',base+'/tasks/1?summary=1')[1]['summary']
+        self.assertEqual((summary['examples'],summary['exact'],summary['ignoreCase']),(1,0,1))
+        self.assertNotIn('secret sample',json.dumps(summary))
+        groups=self.request('GET',base+'/optimizations?page=1&page_size=5&summary=1')[1]
+        self.assertEqual(groups['total'],1);self.assertEqual(groups['studies'][0]['summary']['best_loss'],.5)
+        self.assertNotIn('trials',groups['studies'][0])
+        self.assertEqual(self.request('GET',base+'/runs?page=0')[0],400)
+
+    def test_import_preview_skips_exact_duplicates_and_keeps_conflicts(self):
+        _,project=self.request('POST','/api/v1/projects',{'name':'Imports','task_type':'text'})
+        base=f"/api/v1/projects/{project['id']}"
+        self.request('POST',base+'/examples',{'input':'same','output':'answer'})
+        rows=[{'input':'same','output':'answer'},{'input':'same','output':'answer'},
+              {'input':'new','output':'one'},{'input':'new','output':'one'},
+              {'input':'same','output':'different'},{'input':'same','output':'answer','split':'train'},
+              {'input':'same','output':'answer','provenance':{'id':'source-2'}},
+              {'input':' same','output':'answer'}]
+        payload={'content':'\n'.join(json.dumps(row) for row in rows),'skip_duplicates':True}
+        status,preview=self.request('POST',base+'/imports',{**payload,'preview':True})
+        self.assertEqual(status,200);self.assertEqual((preview['total'],preview['count'],preview['skipped'],preview['conflicts']),(8,5,3,3))
+        self.assertEqual(len(self.request('GET',base+'/examples')[1]['examples']),1)
+        status,result=self.request('POST',base+'/imports',payload)
+        self.assertEqual(status,201);self.assertEqual((result['count'],result['skipped'],result['conflicts']),(5,3,3))
+        examples=self.request('GET',base+'/examples')[1]['examples'];self.assertEqual(len(examples),6)
+        self.assertTrue(any(e.get('source',{}).get('id')=='source-2' for e in examples))
+        _,again=self.request('POST',base+'/imports',payload)
+        self.assertEqual((again['count'],again['skipped'],again['import_id']),(0,8,None))
+        _,legacy=self.request('POST',base+'/imports',{'content':json.dumps(rows[0])})
+        self.assertEqual((legacy['count'],legacy['skipped']),(1,0))
+
+    def test_permanent_project_deletion_removes_only_its_data(self):
+        from llmtron import optimization
+        _,project=self.request('POST','/api/v1/projects',{'name':'Delete all','task_type':'text'})
+        _,other=self.request('POST','/api/v1/projects',{'name':'Keep','task_type':'text'})
+        pid=project['id'];base=f'/api/v1/projects/{pid}'
+        with database(Path(self.tmp.name)/'data.sqlite3') as db:
+            jobs.install(db); tasks.install(db); optimization.install(db)
+            db.execute("INSERT INTO examples(id,project_id,input,output,label_origin,review_state) VALUES (1,?,'a','b','human','reviewed')",(pid,))
+            db.execute("INSERT INTO examples(id,project_id,input,output,label_origin,review_state) VALUES (2,?,'keep','yes','human','reviewed')",(other['id'],))
+            db.execute("INSERT INTO versions(id,project_id,name,seed,sha256) VALUES (1,?,'v','1','hash')",(pid,))
+            db.execute("INSERT INTO version_examples(version_id,example_id,split,snapshot) VALUES (1,1,'train','{}')")
+            db.execute("INSERT INTO runs(id,project_id,version_id,name,base_model,config,status) VALUES (1,?,1,'r','model','{}','completed')",(pid,))
+            db.execute("INSERT INTO job_attempts(id,run_id,lease_hash,state) VALUES (1,1,'hash','completed')")
+            db.execute("INSERT INTO job_events(attempt_id,kind,message) VALUES (1,'log','event')")
+            db.execute("INSERT INTO job_artifacts(attempt_id,name,sha256,size) VALUES (1,'manifest.json','hash',1)")
+            study=db.execute("INSERT INTO optimization_studies(project_id,source_run_id,name,search_space,trial_limit,state) VALUES (?,1,'study','{}',2,'completed')",(pid,)).lastrowid
+            db.execute("INSERT INTO optimization_trials(study_id,number,run_id,params) VALUES (?,1,1,'{}')",(study,))
+            db.execute("INSERT INTO worker_tasks(id,project_id,kind,payload,state) VALUES (1,?,'evaluation','{}','completed')",(pid,))
+            db.execute("INSERT INTO project_prompts(project_id,name,content,sha256) VALUES (?,'p','hi','hash')",(pid,))
+            db.execute("CREATE TABLE sweeps (id INTEGER PRIMARY KEY,project_id INTEGER NOT NULL,name TEXT NOT NULL,source_run_id INTEGER NOT NULL,created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,deleted_at TEXT)")
+            db.execute("CREATE TABLE sweep_runs (sweep_id INTEGER NOT NULL REFERENCES sweeps(id),run_id INTEGER NOT NULL REFERENCES runs(id),PRIMARY KEY(sweep_id,run_id))")
+            db.execute("INSERT INTO sweeps(id,project_id,name,source_run_id) VALUES (1,?,'old',1)",(pid,))
+            db.execute("INSERT INTO sweep_runs(sweep_id,run_id) VALUES (1,1)")
+        artifact=Path(self.tmp.name)/'artifacts'/'1';artifact.mkdir(parents=True);(artifact/'manifest.json').write_text('x')
+        status,result=self.request('DELETE',base+'?permanent=1')
+        self.assertEqual(status,200);self.assertTrue(result['permanent']);self.assertFalse(artifact.exists())
+        self.assertEqual(self.request('GET',base)[0],404);self.assertEqual(self.request('GET',f"/api/v1/projects/{other['id']}")[0],200)
+        with database(Path(self.tmp.name)/'data.sqlite3') as db:
+            for table in ('runs','job_attempts','job_events','job_artifacts','versions','version_examples','optimization_studies','optimization_trials','sweeps','sweep_runs','worker_tasks','project_prompts'):
+                self.assertEqual(db.execute('SELECT count(*) FROM '+table).fetchone()[0],0,table)
+            self.assertEqual(db.execute('SELECT count(*) FROM examples WHERE project_id=?',(other['id'],)).fetchone()[0],1)
+            self.assertEqual(db.execute('SELECT count(*) FROM model_catalog').fetchone()[0],1)
+            self.assertEqual(db.execute('SELECT count(*) FROM run_cleanup_queue WHERE attempt_id=1 AND web_done=1').fetchone()[0],1)
+            self.assertEqual(db.execute('SELECT count(*) FROM task_cleanup_queue WHERE task_id=1').fetchone()[0],1)
+
+    def test_permanent_project_deletion_blocks_active_or_cross_project_work(self):
+        _,project=self.request('POST','/api/v1/projects',{'name':'Busy','task_type':'text'})
+        _,other=self.request('POST','/api/v1/projects',{'name':'Other','task_type':'text'})
+        pid=project['id'];base=f'/api/v1/projects/{pid}'
+        with database(Path(self.tmp.name)/'data.sqlite3') as db:
+            jobs.install(db);tasks.install(db)
+            db.execute("INSERT INTO versions(id,project_id,name,seed,sha256) VALUES (1,?,'v','1','hash')",(pid,))
+            db.execute("INSERT INTO runs(id,project_id,version_id,name,base_model,config,status) VALUES (1,?,1,'r','model','{}','queued')",(pid,))
+            db.execute("INSERT INTO job_attempts(id,run_id,lease_hash,state) VALUES (1,1,'hash','completed')")
+        self.assertEqual(self.request('DELETE',base+'?permanent=1')[0],400)
+        with database(Path(self.tmp.name)/'data.sqlite3') as db:
+            db.execute("UPDATE runs SET status='completed' WHERE id=1")
+            db.execute("INSERT INTO worker_tasks(project_id,kind,payload,state) VALUES (?,'evaluation',?,'completed')",(other['id'],canonical({'adapter_attempt_id':1})))
+        self.assertEqual(self.request('DELETE',base+'?permanent=1')[0],400)
+        self.assertEqual(self.request('GET',base)[0],200)
+        with database(Path(self.tmp.name)/'data.sqlite3') as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM runs WHERE id=1').fetchone()[0],1)
+            self.assertEqual(db.execute('SELECT count(*) FROM run_cleanup_queue').fetchone()[0],0)
+
     def test_reruns_and_stats(self):
         with patch.dict(os.environ, {'LLM_TRON_WORKER_TOKEN':'worker-secret','LLM_TRON_TRAINING_ENABLED':'1'}):
             _,project=self.request('POST','/api/v1/projects',{'name':'Retries','task_type':'text'})

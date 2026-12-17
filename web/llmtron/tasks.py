@@ -9,8 +9,10 @@ def install(db):
     if 'deleted_at' not in {r['name'] for r in db.execute('PRAGMA table_info(model_catalog)')}:
         db.execute('ALTER TABLE model_catalog ADD COLUMN deleted_at TEXT')
     db.execute('''CREATE TABLE IF NOT EXISTS worker_tasks (id INTEGER PRIMARY KEY, project_id INTEGER, kind TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'queued', lease_hash TEXT, result TEXT, error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
+    db.execute('CREATE INDEX IF NOT EXISTS worker_tasks_project_kind_order ON worker_tasks(project_id,kind,id DESC)')
     db.execute('CREATE TABLE IF NOT EXISTS task_counter (id INTEGER PRIMARY KEY CHECK(id=1), value INTEGER NOT NULL)')
-    db.execute('INSERT OR IGNORE INTO task_counter(id,value) SELECT 1,COALESCE(MAX(id),0) FROM worker_tasks')
+    if not db.execute('SELECT 1 FROM task_counter WHERE id=1').fetchone():
+        db.execute('INSERT OR IGNORE INTO task_counter(id,value) SELECT 1,COALESCE(MAX(id),0) FROM worker_tasks')
     if 'progress' not in {r['name'] for r in db.execute('PRAGMA table_info(worker_tasks)')}:
         db.execute("ALTER TABLE worker_tasks ADD COLUMN progress TEXT NOT NULL DEFAULT '{}'")
     if 'deleted_at' not in {r['name'] for r in db.execute('PRAGMA table_info(worker_tasks)')}:
