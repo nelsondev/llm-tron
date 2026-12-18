@@ -5,13 +5,14 @@ import { resultFor, resultCounts, advisoryResults, definitionSignature, loadEval
 import ValidatorInspector from './ValidatorInspector.vue'
 import ValidatorFlow from './ValidatorFlow.vue'
 import ValidatorTestPanel from './ValidatorTestPanel.vue'
+import ValidatorCredentials from './ValidatorCredentials.vue'
 import ValidatorLibraryDialog from './ValidatorLibraryDialog.vue'
 import StandardDialog from './StandardDialog.vue'
 import { decodeGraphFile, downloadGraphFile, GRAPH_FILE_MAX_BYTES } from './validator-file.js'
 import { toGraph, graphProblem, rewireEdges, autoLayout, snapToGrid } from './validator-graph.js'
 import { valueDefaults, valueNodeKinds, valuePorts, valueOptions } from './validator-values.js'
 import { embeddingMetrics, mathOperations } from './validator-math.js'
-import { inferencePresets, readPresetFields } from './inference-presets.js'
+import { inferencePresets, readPresetFields, credentialRequirements, credentialScope, bindCredentialScope } from './inference-presets.js'
 const props=defineProps({projectId:[String,Number],projectName:{type:String,default:''},taskId:[String,Number],resultHash:String,evaluation:{type:Object,default:()=>({})},library:{type:Boolean,default:false},api:Function,confirmRemoval:Function})
 const selectedId=ref(''), graphLibraryOpen=ref(false), importInput=ref(null), graphCandidate=ref(null)
 const steps=ref([]),edges=ref([]),source=ref({x:40,y:160}),revision=ref(0),draftReady=ref(false),saveState=ref('Loading…'),saveError=ref('')
@@ -21,8 +22,9 @@ const testDraft=ref({input:'',output:'',reference:'',speed:'normal',keys:{}}),te
 let testWorker=null,testTimer=null,testDeadline=null,testToken=0
 const kinds=[['parse_json','Parse JSON'],['required','Required field'],['type','Field type'],['nonempty','Nonempty field'],['regex','Regular expression'],['expression','JavaScript expression'],['all','All (AND)'],['any','Any (OR)'],['not','Not'],['result','Validation result'],['string','Text constant'],['number','Number constant'],['list','List constant'],['boolean','Boolean constant'],['api','API request'],['embedding','Embedding similarity'],['cross_encoder','Cross-encoder score'],['number_compare','Compare number'],['number_range','Number in range'],['number_math','Math operation'],['number_clamp','Clamp number']]
 kinds.push(...valueNodeKinds.map(kind=>[kind,({example_value:'Example field',text_op:'Text operation',value_compare:'Compare values',binary_math:'Math with two values',choose:'Choose value',json_get:'Get JSON field',collection_op:'List operation',surface_similarity:'Text overlap / edit distance'})[kind]]))
-const requiredProviders=computed(()=>[...new Set(steps.value.filter(step=>step.kind==='api' && inferencePresets[step.api_provider]?.auth).map(step=>step.api_provider))])
-const missingKeys=computed(()=>requiredProviders.value.some(provider=>!apiKeys.value[provider]?.trim()))
+const requiredProviders=computed(()=>credentialRequirements(steps.value))
+watch(requiredProviders,items=>{for(const item of items){const scope=credentialScope(item,props.projectId);bindCredentialScope(apiKeys.value,item.id,scope);bindCredentialScope(testDraft.value.keys,item.id,scope)}},{flush:'sync'})
+const missingKeys=computed(()=>requiredProviders.value.some(item=>!apiKeys.value[item.id]?.trim()))
 const hasApi=computed(()=>steps.value.some(step=>['api','embedding','cross_encoder'].includes(step.kind)))
 const examples=ref([]), examplesLoading=ref(false), analysisState=ref(''), analysisHash=ref(''), resultsPage=ref(1)
 const analysisPath=computed(()=>`/projects/${props.projectId}/tasks/${props.taskId}/validator-analyses`)
@@ -42,6 +44,7 @@ const cleanDefinition=computed(()=>({graph:1,source:{...source.value},edges:edge
   if(step.kind==='expression')Object.assign(value,{expression:step.expression,requires_json:step.requires_json})
   if(['string','number','boolean','list'].includes(step.kind))value.constant=step.constant
   if(step.kind==='api'){Object.assign(value,{api_url:step.api_url,api_method:step.api_method,api_body:step.api_body,api_expression:step.api_expression});if(step.api_provider)value.api_provider=step.api_provider}
+  if(['api','embedding','cross_encoder'].includes(step.kind) && step.auth_mode)value.auth_mode=step.auth_mode
   if(step.kind==='number_math'){Object.assign(value,{math_operation:step.math_operation,math_operand:step.math_operand});if(step.math_input)value.math_input=step.math_input}
   if(step.kind==='number_compare')Object.assign(value,{number_operator:step.number_operator,number_target:step.number_target})
   if(['number_range','number_clamp'].includes(step.kind))Object.assign(value,{number_min:step.number_min,number_max:step.number_max})
@@ -172,7 +175,7 @@ function startTest(){
   testWorker.onerror=()=>{if(current!==testToken)return;stopTest('');testState.value.error='The isolated validator engine could not start.'}
   testWorker.postMessage({trace:true,definition:JSON.parse(JSON.stringify(cleanDefinition.value)),evaluation:{examples:[{example_id:1,input:testDraft.value.input,output:testDraft.value.output,reference:testDraft.value.reference}]},credentials:{...testDraft.value.keys}})
 }
-const missingTestKeys=computed(()=>requiredProviders.value.some(provider=>!testDraft.value.keys[provider]?.trim()))
+const missingTestKeys=computed(()=>requiredProviders.value.some(item=>!testDraft.value.keys[item.id]?.trim()))
 function schedule(){
   if(props.library){
     if(!draftReady.value)return
@@ -243,13 +246,14 @@ onBeforeUnmount(()=>{stopTest('');testDraft.value.keys={};apiKeys.value={};clear
       <input ref="importInput" type="file" accept=".json,application/json" hidden @change="importGraphFile"/>
       <div class="validator-editor" :class="{'validator-editor--inspecting':selectedStep}"><ValidatorFlow :project-name="projectName" :save-state="saveState" :source="source" :steps="steps" :edges="edges" :selected-id="selectedId" :kinds="kinds" :test-output="testDraft.output" :test-state="testState" @graph-library="graphLibraryOpen=true" @export-graph="exportCurrent" @import-graph="importInput?.click()" @test-output="testDraft.output=$event" @test-play="startTest" @select="selectedId=$event" @connect="connect" @disconnect="disconnect" @disconnect-edge="disconnectEdge" @move="moveNode" @update="updateNode" @organize="organize" @add="add" @remove="removeStep"/>
       <Transition name="inspector-slide"><ValidatorInspector v-if="selectedStep" :node="selectedStep" :needs-parse="needsParseWarning" @update="updateNode" @close="selectedId=''">
-        <template #source-test><ValidatorTestPanel :draft="testDraft" :state="testState" :validation="validation" :providers="requiredProviders" :has-external="hasApi" @start="startTest" @next="advanceTest" @stop="stopTest()"/></template>
+        <template #source-test><ValidatorTestPanel :api="api" :project-id="projectId" :draft="testDraft" :state="testState" :validation="validation" :providers="requiredProviders" :has-external="hasApi" @start="startTest" @next="advanceTest" @stop="stopTest()"/></template>
+        <template #credentials><template v-if="credentialRequirements([selectedStep]).length"><ValidatorCredentials :api="api" :project-id="projectId" :requirements="credentialRequirements([selectedStep])" :values="testDraft.keys" :disabled="testState.running"/><p class="inspector-section__hint">Use a saved account key for graph tests, evaluations, and chat. Keys are not saved with the node.</p></template></template>
         <template #test-result><div v-if="testState.checks[selectedId]" class="validator-test__status"><strong>{{ testState.checks[selectedId].status }}</strong> · {{ testState.checks[selectedId].message }}<span v-if="testState.checks[selectedId].value!==undefined"> · {{ testState.checks[selectedId].value }}</span></div></template>
       </ValidatorInspector></Transition></div>
     </template>
     <ValidatorLibraryDialog v-if="library && graphLibraryOpen" :api="api" :definition="graphSnapshot()" @close="graphLibraryOpen=false" @load="chooseLibraryGraph"/>
     <StandardDialog v-if="library && graphCandidate" title="Replace project graph?" eyebrow="Import graph" @close="graphCandidate=null"><div class="graph-import-confirm"><p>Loading <strong>{{ graphCandidate.label }}</strong> replaces this project’s current validator and saves the imported graph here.</p><p>{{ graphCandidate.definition.steps.length }} nodes · {{ graphCandidate.definition.edges.length }} connections</p><p>Review any expressions, API addresses, and request bodies before running checks. Graphs may contain service settings.</p></div><template #actions><button type="button" class="btn-secondary" @click="graphCandidate=null">Cancel</button><button type="button" class="btn-primary" @click="applyCandidate">Replace graph</button></template></StandardDialog>
-    <div v-if="!library && hasApi && !validation" class="validator-workbench__notice validator-api-consent"><div><strong>External validation</strong><p>Checks may send evaluation inputs, outputs, and references from your browser to the configured services. API keys stay in this page's memory and are not saved.</p><label v-for="provider in requiredProviders" :key="provider" class="label">{{ inferencePresets[provider].label }} API key<input v-model="apiKeys[provider]" type="password" class="field" autocomplete="off" :aria-label="`${inferencePresets[provider].label} API key`"/></label><p v-if="requiredProviders.includes('claude')">Claude browser access may depend on your Anthropic organization settings.</p></div><label class="validator-api-consent__approval"><input v-model="apiApproved" type="checkbox"/> Allow these requests</label></div>
+    <div v-if="!library && hasApi && !validation" class="validator-workbench__notice validator-api-consent"><div><strong>External validation</strong><p>Checks may send evaluation inputs, outputs, and references from your browser to the configured services. Saved keys are private to your account and are not included in the graph.</p><ValidatorCredentials :api="api" :project-id="projectId" :requirements="requiredProviders" :values="apiKeys"/><p v-if="requiredProviders.some(item=>item.id==='claude')">Claude browser access may depend on your Anthropic organization settings.</p></div><label class="validator-api-consent__approval"><input v-model="apiApproved" type="checkbox"/> Allow these requests</label></div>
     <p v-if="!library && examplesLoading" role="status" class="text-xs text-[#aaa3b3]">Loading evaluation examples…</p><p v-if="!library && validation" class="text-xs text-[#aaa3b3]">{{ validation }} <RouterLink :to="`/projects/${projectId}/validator`" class="text-violet-300 underline">Edit validator</RouterLink></p><p v-else-if="!library && running" role="status" class="text-xs text-[#aaa3b3]">Analyzing saved outputs<span v-if="progress"> · {{ progress.completed }} / {{ progress.total }} examples</span>…</p>
 
   </template>

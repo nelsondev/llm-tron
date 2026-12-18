@@ -2,14 +2,15 @@
 import {computed,onMounted,onBeforeUnmount,ref} from 'vue'
 import StandardDialog from './StandardDialog.vue'
 import {toGraph,graphProblem} from './validator-graph.js'
-import {inferencePresets} from './inference-presets.js'
+import {credentialRequirements} from './inference-presets.js'
+import ValidatorCredentials from './ValidatorCredentials.vue'
 import { CheckCircleIcon, XCircleIcon, ExclamationTriangleIcon, MinusCircleIcon, ChartBarIcon, ChevronDownIcon } from '@heroicons/vue/24/outline'
 const props=defineProps({projectId:{type:[String,Number],required:true},input:{type:String,default:''},output:{type:String,required:true},api:{type:Function,required:true},automatic:{type:Boolean,default:false}})
 const emit=defineEmits(['close','finished'])
 const graph=ref(null),loading=ref(true),running=ref(false),error=ref(''),results=ref(null),keys=ref({}),externalApproved=ref(false),needsAttention=ref(false)
 let worker=null,timer,disposed=false
 const external=computed(()=>graph.value?.steps.filter(s=>['api','embedding','cross_encoder'].includes(s.kind)) || [])
-const providers=computed(()=>[...new Set(external.value.filter(s=>s.kind==='api' && inferencePresets[s.api_provider]?.auth).map(s=>s.api_provider))])
+const providers=computed(()=>credentialRequirements(external.value))
 const problem=computed(()=>graph.value ? graphProblem(graph.value) : '')
 const finalResult=computed(()=>{const resultNode=graph.value?.steps.find(s=>s.kind==='result');return results.value?.find(item=>item.id===resultNode?.id)})
 const nameFor=id=>graph.value?.steps.find(node=>node.id===id)?.name || id
@@ -18,7 +19,7 @@ const iconFor=value=>({pass:CheckCircleIcon,fail:XCircleIcon,error:ExclamationTr
 const checkCount=computed(()=>graph.value?.steps.filter(node=>node.kind!=='result').length || 0)
 function stop(){clearTimeout(timer);worker?.terminate();worker=null;running.value=false}
 function run(){
- if(!graph.value || problem.value || running.value || (external.value.length && !externalApproved.value) || providers.value.some(p=>!keys.value[p]?.trim()))return
+ if(!graph.value || problem.value || running.value || (external.value.length && !externalApproved.value) || providers.value.some(item=>!keys.value[item.id]?.trim()))return
  stop();error.value='';results.value=null;running.value=true
  worker=new Worker(new URL('./validator-worker.js',import.meta.url),{type:'module'})
  worker.onmessage=event=>{if(event.data.progress)return;stop();if(event.data.error){error.value=event.data.error;needsAttention.value=true}else{results.value=event.data.results?.[0]?.adapter || [];const resultNode=graph.value.steps.find(s=>s.kind==='result');const result=results.value.find(item=>item.id===resultNode?.id);if(result){emit('finished',{status:result.status,...(result.value!=null?{value:result.value}:{})});if(props.automatic)emit('close')}else{error.value='The validator returned no final result.';needsAttention.value=true}}}
@@ -41,13 +42,13 @@ onBeforeUnmount(()=>{disposed=true;stop();keys.value={}})
    <template v-else>
     <div class="chat-validation__graph"><div class="chat-validation__graph-icon"><CheckCircleIcon/></div><div><strong>Project validator</strong><span>{{ checkCount }} {{ checkCount === 1 ? 'node' : 'nodes' }} · Saved graph</span></div><span class="chat-validation__ready">Ready</span></div>
     <div v-if="external.length" class="chat-validation__warning"><ExclamationTriangleIcon/><div><strong>External services</strong><p>This graph can send the message and response to its configured services from your browser.</p><label><input v-model="externalApproved" type="checkbox"/> Allow these requests for this check</label></div></div>
-    <label v-for="provider in providers" :key="provider" class="label mt-3">{{ inferencePresets[provider].label }} API key<input v-model="keys[provider]" class="field" type="password" autocomplete="off" placeholder="Enter API key"/><span class="chat-validation__hint">Held in this browser for this check.</span></label>
+    <ValidatorCredentials :api="api" :project-id="projectId" :requirements="providers" :values="keys" :disabled="running"/>
     <div v-if="running" class="chat-validation__loading" role="status"><span class="chat-validation__spinner"/> Running your validator…</div>
     <div v-if="results" class="chat-validation__results" aria-live="polite"><div v-if="finalResult" class="chat-validation__summary" :class="`chat-validation__status--${finalResult.status}`"><component :is="iconFor(finalResult.status)"/><div><strong>{{ statusFor(finalResult.status) }}<span v-if="finalResult.value!=null"> · {{ finalResult.value }}</span></strong><p v-if="finalResult.message">{{ finalResult.message }}</p></div></div><div class="chat-validation__results-heading">NODE RESULTS</div><div v-for="item in results.filter(r=>r.id!==finalResult?.id)" :key="item.id" class="chat-validation__row"><div class="chat-validation__row-main"><component :is="iconFor(item.status)" :class="`chat-validation__status--${item.status}`"/><div><strong>{{ nameFor(item.id) }}</strong><p v-if="item.message">{{ item.message }}</p></div></div><span :class="`chat-validation__status--${item.status}`">{{ statusFor(item.status) }}<template v-if="item.value!=null"> · {{ item.value }}</template></span></div></div>
    </template>
   </template>
   <p v-if="error" class="chat-validation__error" role="alert">{{ error }}</p>
  </div>
- <template #actions><button type="button" class="btn-secondary" @click="emit('close')">Close</button><button v-if="graph && !problem" type="button" class="btn-primary" :disabled="running || (external.length && !externalApproved) || providers.some(p=>!keys[p]?.trim())" @click="run">{{ running ? 'Running…' : results ? 'Run again' : 'Run validator' }}</button></template>
+ <template #actions><button type="button" class="btn-secondary" @click="emit('close')">Close</button><button v-if="graph && !problem" type="button" class="btn-primary" :disabled="running || (external.length && !externalApproved) || providers.some(item=>!keys[item.id]?.trim())" @click="run">{{ running ? 'Running…' : results ? 'Run again' : 'Run validator' }}</button></template>
 </StandardDialog>
 </template>

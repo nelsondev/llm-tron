@@ -46,6 +46,8 @@ try{
     if(node.kind==='number_math')assert.ok(html.includes('Operation') && html.includes('Connect Value output') && !html.includes('Connect Pass output'),node.kind)
   }
   const {default:Library}=await vite.ssrLoadModule('/src/ValidatorLibraryDialog.vue')
+  const credentialHtml=await renderToString(createSSRApp({render:()=>h(Inspector,{node:{id:'openai',name:'OpenAI',kind:'api',api_provider:'openai',api_url:inferencePresets.openai.url,api_method:'POST',api_body:inferencePresets.openai.body,api_expression:inferencePresets.openai.expression}}, {credentials:()=>h('span','Session key field')})}))
+  assert.ok(credentialHtml.includes('Session key field'))
   const libraryHtml=await renderToString(createSSRApp({render:()=>h(Library,{api:async()=>({graphs:[]}),definition:{graph:1,steps:[],edges:[]}})}))
   assert.ok(libraryHtml.includes('Graph library') && libraryHtml.includes('Save to library'))
   console.log('Saved inference nodes and inspectors render for every provider')

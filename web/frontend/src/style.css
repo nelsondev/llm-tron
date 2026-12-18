@@ -1453,3 +1453,9 @@ input[type=checkbox], input[type=radio], input[type=range] { accent-color:var(--
 .validator-result-badge--advisory { font-weight:400; }
 .validator-result-badges { max-width:60%; }
 @media(max-width:640px) { .validator-result-badges { max-width:52%; } .validator-result-badge--advisory { white-space:normal; text-align:right; } }
+/* Keep the tour usable at high zoom and on short screens. */
+.tour-card { max-height:calc(100dvh - 24px); overflow-y:auto; overscroll-behavior:contain; }
+.tour-overlay { isolation:isolate; }
+@media(max-width:420px) { .tour-card { padding:.85rem; }.tour-card p { line-height:1.45; }.tour-card__action { margin-top:.6rem; padding:.5rem; }.tour-card__footer { flex-wrap:wrap; } }
+.validator-credential__endpoint { display:block; margin-top:.3rem; color:#aaa3b3; font-size:.68rem; line-height:1.35; overflow-wrap:anywhere; }
+.validator-credential__actions { display:flex; flex-wrap:wrap; gap:.4rem; align-items:center; margin-top:.4rem; }.validator-credential__actions button { padding:.3rem .55rem; font-size:.7rem; }.validator-credential__actions span { color:#aaa3b3; font-size:.68rem; }

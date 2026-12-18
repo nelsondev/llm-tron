@@ -1,8 +1,10 @@
 import { analyzeValidators } from './validator-engine.js'
+import { nodeCredentialEnvName } from './inference-presets.js'
 let raw=''
 for await (const chunk of process.stdin){raw+=chunk;if(raw.length>2*1024*1024)throw Error('Checkpoint validation input is too large')}
 const request=JSON.parse(raw)
 const credentials={openai:process.env.LLM_TRON_VALIDATOR_OPENAI_KEY || '',gemini:process.env.LLM_TRON_VALIDATOR_GEMINI_KEY || '',claude:process.env.LLM_TRON_VALIDATOR_CLAUDE_KEY || ''}
+for(const step of request.definition.steps || [])if(['api','embedding','cross_encoder'].includes(step.kind) && step.auth_mode && step.auth_mode!=='none')credentials[`node:${step.id}`]=process.env[nodeCredentialEnvName(step.id)] || ''
 const results=await analyzeValidators(request.definition,{examples:request.examples},()=>{},credentials)
 const finalIndex=request.definition.steps.findIndex(step=>step.kind==='result')
 if(finalIndex<0)throw Error('Validator needs a result node')

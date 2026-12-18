@@ -68,7 +68,8 @@ async function callApi(step,example,text,context,credentials){
   }
   const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),60000)
   try{
-    const headers={...(body?{'Content-Type':'application/json'}:{}),...requestHeaders(step.api_provider,url,credentials[step.api_provider])}
+    const key=credentials[step.api_provider] || credentials[`node:${step.id}`]
+    const headers={...(body?{'Content-Type':'application/json'}:{}),...requestHeaders(step.api_provider,url,key,step.auth_mode)}
     const response=await fetch(url.href,{method:step.api_method,headers,body,mode:'cors',credentials:'omit',redirect:'error',signal:controller.signal})
     if(!response.ok)throw Error(`API returned HTTP ${response.status}`)
     const reader=response.body?.getReader(),chunks=[];let size=0
@@ -80,7 +81,7 @@ async function callApi(step,example,text,context,credentials){
   }catch(e){if(e?.name==='AbortError')throw Error('API request timed out after 60 seconds');if(e instanceof TypeError)throw Error('Could not reach API. Check the URL, browser CORS and HTTPS settings.');throw e}
   finally{clearTimeout(timeout)}
 }
-async function semanticScore(step,example,text){
+async function semanticScore(step,example,text,credentials){
   const comparison=step.score_compare==='reference' ? example.reference : example.input
   if(typeof comparison!=='string' || !comparison.trim() || !text.trim())return null
   let url;try{url=new URL(step.score_url)}catch{throw Error('Enter a valid scoring endpoint')}
@@ -89,7 +90,7 @@ async function semanticScore(step,example,text){
   const body=JSON.stringify(payload);if(new TextEncoder().encode(body).length>128*1024)throw Error('Scoring request exceeds 128 KB')
   const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),60000)
   try{
-    const response=await fetch(url.href,{method:'POST',headers:{'Content-Type':'application/json'},body,mode:'cors',credentials:'omit',redirect:'error',signal:controller.signal})
+    const response=await fetch(url.href,{method:'POST',headers:{'Content-Type':'application/json',...requestHeaders(null,url,credentials[`node:${step.id}`],step.auth_mode)},body,mode:'cors',credentials:'omit',redirect:'error',signal:controller.signal})
     if(!response.ok)throw Error(`Scoring service returned HTTP ${response.status}`)
     const reader=response.body?.getReader(),chunks=[];let size=0
     if(reader){while(true){const part=await reader.read();if(part.done)break;size+=part.value.byteLength;if(size>1024*1024){await reader.cancel();throw Error('Scoring response exceeds 1 MB')}chunks.push(part.value)}}
@@ -154,7 +155,7 @@ async function evaluateGraph(definition,example,text,credentials,onTrace){
     else if(step.kind==='list'){try{data=JSON.parse(step.constant);if(!Array.isArray(data))throw Error();check=result(id,'pass',`List: ${data.length} items`)}catch{check=result(id,'error','Enter a valid JSON array')}}
     else if(step.kind==='number'){data=Number(step.constant);check=Number.isFinite(data)?result(id,'metric','Number value',data):result(id,'error','Enter a finite number')}
     else if(step.kind==='boolean'){data=step.constant;check=result(id,data?'pass':'fail',data?'True':'False')}
-    else if(['embedding','cross_encoder'].includes(step.kind)){try{const score=await semanticScore(step,example,text);if(score===null)check=result(id,'skipped','Comparison text or model output is missing');else{data=score;const metric=step.kind==='embedding'?embeddingMetrics[step.score_metric || 'cosine']:null,label=metric?.label || 'Cross-encoder score',formatted=Number(score.toPrecision(5));if(!step.score_threshold.trim())check=result(id,'metric',label,score);else{const threshold=Number(step.score_threshold),lower=!!metric?.lower;check=result(id,(lower?score<=threshold:score>=threshold)?'pass':'fail',`${label}: ${formatted} (${lower?'maximum':'minimum'} ${threshold})`)}}}catch(e){check=result(id,'error',e?.message || 'Scoring request failed')}}
+    else if(['embedding','cross_encoder'].includes(step.kind)){try{const score=await semanticScore(step,example,text,credentials);if(score===null)check=result(id,'skipped','Comparison text or model output is missing');else{data=score;const metric=step.kind==='embedding'?embeddingMetrics[step.score_metric || 'cosine']:null,label=metric?.label || 'Cross-encoder score',formatted=Number(score.toPrecision(5));if(!step.score_threshold.trim())check=result(id,'metric',label,score);else{const threshold=Number(step.score_threshold),lower=!!metric?.lower;check=result(id,(lower?score<=threshold:score>=threshold)?'pass':'fail',`${label}: ${formatted} (${lower?'maximum':'minimum'} ${threshold})`)}}}catch(e){check=result(id,'error',e?.message || 'Scoring request failed')}}
     else if(step.kind==='number_math'){
       const first=edges.findIndex(edge=>!edge.port),second=edges.findIndex(edge=>edge.port==='operand'),primary=parents[first],previous=primary?.check,number=previous?.status==='metric'?previous.value:primary?.data,operation=mathOperations[step.math_operation]
       if(previous?.status==='error')check=result(id,'error','Upstream check failed with an error')

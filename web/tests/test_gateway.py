@@ -83,6 +83,35 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(replay.get('/api/v1/projects').status_code,401)
         fresh=self.csrf();self.assertEqual(self.client.post('/api/v1/auth/login',json={'username':'admin','password':'a-strong-passphrase'},headers={'X-CSRFToken':fresh}).status_code,200)
         self.assertEqual(self.client.post('/api/v1/auth/setup',json=data,headers={'X-CSRFToken':self.csrf()}).status_code,409)
+    def test_validator_credentials_are_encrypted_private_and_endpoint_scoped(self):
+        path='/api/v1/auth/validator-credentials'
+        scope={'slot':'provider:openai','endpoint':'https://api.openai.com'}
+        self.assertEqual(self.client.post(path,json=scope).status_code,400)  # CSRF applies before authentication
+        data={'username':'admin','password':'a-strong-passphrase','registration_policy':'admin'}
+        self.assertEqual(self.client.post('/api/v1/auth/setup',json=data,headers={'X-CSRFToken':self.csrf()}).status_code,201)
+        headers={'X-CSRFToken':self.csrf()};secret='example-secret-never-real'
+        self.assertEqual(self.client.put(path,json={**scope,'token':secret},headers=headers).status_code,200)
+        self.assertNotIn(secret.encode(),(Path(self.tmp.name)/'auth.sqlite3').read_bytes())
+        self.assertEqual(self.client.get(path).get_json()['credentials'],[scope])
+        self.assertNotIn(secret,self.client.get(path).get_data(as_text=True))
+        self.assertEqual(self.client.post(path,json=scope,headers=headers).get_json()['token'],secret)
+        self.assertEqual(self.client.post(path,json={**scope,'endpoint':'https://evil.example'},headers=headers).status_code,400)
+        custom={'slot':'project:1:node:judge','endpoint':'http://localhost:8000/v1'}
+        self.assertEqual(self.client.put(path,json={**custom,'token':'local-key'},headers=headers).status_code,200)
+        self.assertFalse(self.client.post(path,json={**custom,'endpoint':'http://localhost:8001/v1'},headers=headers).get_json()['configured'])
+        self.assertEqual(self.client.post('/api/v1/auth/users',json={'username':'member','password':'another-strong-password'},headers=headers).status_code,201)
+        member=self.app.test_client();token=member.get('/api/v1/auth/session').get_json()['csrf_token']
+        self.assertEqual(member.post('/api/v1/auth/login',json={'username':'member','password':'another-strong-password'},headers={'X-CSRFToken':token}).status_code,200)
+        token=member.get('/api/v1/auth/session').get_json()['csrf_token']
+        self.assertFalse(member.post(path,json=scope,headers={'X-CSRFToken':token}).get_json()['configured'])
+        reopened=create_gateway(self.tmp.name,self.core.server_address).test_client()
+        reopened_token=reopened.get('/api/v1/auth/session').get_json()['csrf_token']
+        self.assertEqual(reopened.post('/api/v1/auth/login',json={'username':'admin','password':'a-strong-passphrase'},headers={'X-CSRFToken':reopened_token}).status_code,200)
+        reopened_token=reopened.get('/api/v1/auth/session').get_json()['csrf_token']
+        self.assertEqual(reopened.post(path,json=scope,headers={'X-CSRFToken':reopened_token}).get_json()['token'],secret)
+        self.assertEqual(self.client.delete(path,json=scope,headers=headers).status_code,200)
+        self.assertFalse(self.client.post(path,json=scope,headers=headers).get_json()['configured'])
+
     def test_graph_library_requires_sign_in_and_is_shared(self):
         self.assertEqual(self.client.get('/api/v1/validator-library').status_code,401)
         data={'username':'admin','password':'a-strong-passphrase','registration_policy':'admin'}

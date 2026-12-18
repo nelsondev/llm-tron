@@ -29,7 +29,7 @@ The GPU host needs a compatible NVIDIA driver and NVIDIA Container Toolkit. A pr
 
 ## Storage and accounts
 
-The named volume `llm-tron-data` contains project records, snapshots, uploaded artifacts, account data, session secrets, and paired worker credential hashes. Back up the complete volume. Preserve `auth.sqlite3` and `session-secret` together to retain accounts and sessions.
+The named volume `llm-tron-data` contains project records, snapshots, uploaded artifacts, account data, session secrets, and paired worker credential hashes. Back up the complete volume. Preserve `auth.sqlite3`, `session-secret`, and `validator-credential-key` together to retain accounts, sessions, and access to saved validator keys. Validator keys are encrypted at rest and are scoped to the account that saved them.
 
 Worker model caches, job inputs, and local checkpoints are stored separately on the GPU host. Back up that work directory as appropriate. Administrators can revoke paired credentials in Settings after queued and active work has finished.
 

@@ -279,3 +279,27 @@ try{
   assert.throws(()=>decodeGraphFile(JSON.stringify({format:'llm-tron-validator',version:2,definition:draft})),/supported/)
   assert.throws(()=>decodeGraphFile('x'.repeat(300000)),/256 KB/)
 }
+const {credentialRequirements,nodeCredentialEnvName}=await import('../src/inference-presets.js')
+const authenticatedNodes=[{id:'custom-1',name:'Custom judge',kind:'api',api_url:'http://localhost:8000',auth_mode:'bearer'},{id:'score',name:'Reranker',kind:'cross_encoder',score_url:'https://example.test/rerank',auth_mode:'api_key'},{id:'cloud',name:'OpenAI',kind:'api',api_provider:'openai',api_url:'https://api.openai.com/v1/chat/completions'}]
+assert.deepEqual(credentialRequirements(authenticatedNodes).map(x=>x.id),['node:custom-1','node:score','openai'])
+assert.equal(nodeCredentialEnvName('a-b'),'LLM_TRON_VALIDATOR_NODE_612D62_KEY')
+assert.deepEqual(requestHeaders('max',new URL('http://localhost:8000'),'token','bearer'),{Authorization:'Bearer token'})
+assert.deepEqual(requestHeaders(null,new URL('https://example.test'),'token','api_key'),{'x-api-key':'token'})
+assert.throws(()=>requestHeaders(null,new URL('https://example.test'),'bad\nvalue','bearer'))
+let captured=[]
+const savedFetch=globalThis.fetch
+try{
+ globalThis.fetch=async (url,options)=>{captured.push({url,options});return new Response(JSON.stringify(url.includes('rerank')?[{index:0,score:0.8}]:{answer:'PASS'}),{status:200,headers:{'Content-Type':'application/json'}})}
+ const withAuth={graph:1,steps:[{...authenticatedNodes[0],api_method:'POST',api_body:'{}',api_expression:'response.answer === "PASS"'},{...authenticatedNodes[1],score_compare:'input',score_threshold:''}],edges:[{from:'source',to:'custom-1',when:'always'},{from:'source',to:'score',when:'always'}]}
+ const checks=(await analyzeValidators(withAuth,{examples:[{example_id:1,input:'input',output:'output'}]},()=>{},{'node:custom-1':'secret-a','node:score':'secret-b'}))[0].adapter
+ assert.deepEqual(checks.map(x=>x.status),['pass','metric'])
+ assert.equal(captured[0].options.headers.Authorization,'Bearer secret-a');assert.equal(captured[1].options.headers['x-api-key'],'secret-b');assert.equal(captured[0].options.redirect,'error')
+ captured=[];const missing=(await analyzeValidators(withAuth,{examples:[{example_id:1,input:'input',output:'output'}]}))[0].adapter
+ assert.deepEqual(missing.map(x=>x.status),['error','error']);assert.equal(captured.length,0)
+}finally{globalThis.fetch=savedFetch}
+console.log('External nodes use per-node credentials without saving or redirecting them')
+const {credentialScope,bindCredentialScope}=await import('../src/inference-presets.js')
+assert.deepEqual(credentialScope({id:'openai',endpoint:'https://api.openai.com/v1/chat/completions'},4),{slot:'provider:openai',endpoint:'https://api.openai.com'})
+const endpointA=credentialScope({id:'node:custom-1',endpoint:'http://localhost:8000/api'},4),endpointB=credentialScope({id:'node:custom-1',endpoint:'http://localhost:8001/api'},4)
+assert.notDeepEqual(endpointA,endpointB)
+const memory={'node:custom-1':'secret'};bindCredentialScope(memory,'node:custom-1',endpointA);bindCredentialScope(memory,'node:custom-1',endpointB);assert.equal(memory['node:custom-1'],undefined)

@@ -15,13 +15,14 @@ def validate_draft(value):
         raise ValueError('Invalid validator draft')
     if 'source' in value: validate_source(value['source'])
     nodes=set()
-    fields={'name':100,'path':200,'value_type':20,'pattern':512,'flags':4,'expression':2000,'api_url':2000,'api_method':5,'api_body':5000,'api_expression':2000,'api_provider':20,'result_operation':10,'score_url':2000,'score_model':200,'score_compare':12,'score_threshold':40,'number_operator':8,'number_target':40,'number_min':40,'number_max':40,'score_metric':20,'math_operation':20,'math_operand':40,'math_input':12,'value_field':20,'value_operation':20,'value_arg':2000,'value_arg2':2000,'value_path':200,'value_predicate':20}
+    fields={'name':100,'path':200,'value_type':20,'pattern':512,'flags':4,'expression':2000,'api_url':2000,'api_method':5,'api_body':5000,'api_expression':2000,'api_provider':20,'auth_mode':20,'result_operation':10,'score_url':2000,'score_model':200,'score_compare':12,'score_threshold':40,'number_operator':8,'number_target':40,'number_min':40,'number_max':40,'score_metric':20,'math_operation':20,'math_operand':40,'math_input':12,'value_field':20,'value_operation':20,'value_arg':2000,'value_arg2':2000,'value_path':200,'value_predicate':20}
     for step in value['steps']:
         if not isinstance(step,dict) or set(step)-({'id','kind','x','y','requires_json','constant'}|set(fields)): raise ValueError('Invalid validator node')
         key=step.get('id');kind=step.get('kind')
         if not isinstance(key,str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,60}',key) or key=='source' or key in nodes or not isinstance(kind,str) or kind not in KINDS: raise ValueError('Invalid validator node')
         nodes.add(key)
         if any(k in step and (not isinstance(step[k],str) or len(step[k])>limit) for k,limit in fields.items()) or not isinstance(step.get('name'),str): raise ValueError('Invalid validator node fields')
+        if 'auth_mode' in step and (kind not in ('api','embedding','cross_encoder') or step['auth_mode'] not in ('none','bearer','api_key') or (step.get('api_provider') in ('openai','gemini','claude') and step['auth_mode']!='none')): raise ValueError('Invalid authentication mode')
         if 'requires_json' in step and type(step['requires_json']) is not bool: raise ValueError('Invalid validator node fields')
         if 'constant' in step and not (isinstance(step['constant'],str) and len(step['constant'])<=2000 or type(step['constant']) is bool): raise ValueError('Invalid constant')
         for coordinate in ('x','y'):
@@ -78,6 +79,9 @@ def validate_definition(value):
             raise ValueError('Invalid validator name, type or ID')
         if kind in ('all','any','not','result','string','number','boolean','list','api','embedding','cross_encoder','number_compare','number_range','number_math','number_clamp','example_value','text_op','value_compare','binary_math','choose','json_get','collection_op','surface_similarity') and value.get('graph')!=1: raise ValueError('This node requires a graph')
         seen.add(key); normalized={'id':key,'name':name.strip(),'kind':kind}
+        if 'auth_mode' in step:
+            if kind not in ('api','embedding','cross_encoder') or step['auth_mode'] not in ('none','bearer','api_key') or (step.get('api_provider') in ('openai','gemini','claude') and step['auth_mode']!='none'): raise ValueError('Invalid authentication mode')
+            normalized['auth_mode']=step['auth_mode']
         if value.get('graph') == 1:
             x,y=step.get('x'),step.get('y')
             if type(x) not in (int,float) or type(y) not in (int,float) or not math.isfinite(x) or not math.isfinite(y) or not -5000<=x<=5000 or not -5000<=y<=5000: raise ValueError('Invalid node position')

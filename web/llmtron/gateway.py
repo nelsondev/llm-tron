@@ -1,5 +1,6 @@
 """Authenticated web gateway in front of the loopback-only control API."""
 import http.client
+import base64
 import json
 import time
 from urllib.parse import urlsplit
@@ -16,6 +17,7 @@ from pathlib import Path
 
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError
+from cryptography.fernet import Fernet, InvalidToken
 from flask import Flask, Response, jsonify, request, session, send_file
 from flask_sock import Sock
 from simple_websocket import ConnectionClosed
@@ -91,6 +93,17 @@ def create_gateway(data_dir, core_address):
         __tablename__ = 'account_settings'
         key = db.Column(db.String(64), primary_key=True)
         value = db.Column(db.String(128), nullable=False)
+
+    class ValidatorCredential(db.Model):
+        __tablename__ = 'validator_credentials'
+        id = db.Column(db.Integer, primary_key=True)
+        user_id = db.Column(db.Integer, db.ForeignKey('accounts.id', ondelete='CASCADE'), nullable=False)
+        slot = db.Column(db.String(100), nullable=False)
+        endpoint = db.Column(db.String(2000), nullable=False)
+        ciphertext = db.Column(db.Text, nullable=False)
+        __table_args__ = (db.UniqueConstraint('user_id','slot','endpoint'),)
+
+    credential_cipher = Fernet(base64.urlsafe_b64encode(_secret(root / 'validator-credential-key')[:32]))
 
     with app.app_context():
         db.create_all()
@@ -287,6 +300,43 @@ def create_gateway(data_dir, core_address):
                 else: db.session.add(Setting(key=key,value=str(value)))
             db.session.commit()
         return jsonify(password_policy())
+
+    def validator_credential_scope(value):
+        slot=value.get('slot');endpoint=value.get('endpoint')
+        if not isinstance(slot,str) or not re.fullmatch(r'(?:provider:(?:openai|gemini|claude)|project:[1-9][0-9]*:node:[A-Za-z0-9_-]{1,60})',slot):
+            raise ValueError('Invalid credential scope')
+        if not isinstance(endpoint,str) or len(endpoint)>2000: raise ValueError('Invalid credential endpoint')
+        try: url=urlsplit(endpoint)
+        except ValueError: raise ValueError('Invalid credential endpoint')
+        if url.scheme not in ('http','https') or not url.hostname or url.username is not None or url.password is not None or url.fragment:
+            raise ValueError('Invalid credential endpoint')
+        hosts={'provider:openai':'https://api.openai.com','provider:gemini':'https://generativelanguage.googleapis.com','provider:claude':'https://api.anthropic.com'}
+        if slot.startswith('provider:') and endpoint!=hosts[slot]: raise ValueError('Invalid provider endpoint')
+        return slot,endpoint
+
+    @app.route('/api/v1/auth/validator-credentials',methods=['GET','POST','PUT','DELETE'])
+    def validator_credentials():
+        if not current_user.is_authenticated:return jsonify(error='Sign in required'),401
+        try:
+            if request.method=='GET':
+                return jsonify(credentials=[{'slot':row.slot,'endpoint':row.endpoint} for row in ValidatorCredential.query.filter_by(user_id=current_user.id).order_by(ValidatorCredential.slot,ValidatorCredential.endpoint)])
+            data=payload();slot,endpoint=validator_credential_scope(data)
+            row=ValidatorCredential.query.filter_by(user_id=current_user.id,slot=slot,endpoint=endpoint).first()
+            if request.method=='POST':
+                if not row:return jsonify(configured=False)
+                try: token=credential_cipher.decrypt(row.ciphertext.encode('ascii')).decode('utf-8')
+                except (InvalidToken,UnicodeError):return jsonify(error='This saved key cannot be decrypted. Remove it and save it again.'),409
+                return jsonify(configured=True,token=token)
+            if request.method=='DELETE':
+                if row:db.session.delete(row);db.session.commit()
+                return jsonify(ok=True)
+            token=data.get('token')
+            if not isinstance(token,str) or not 1<=len(token)<=4096 or not re.fullmatch(r'[\x21-\x7e]+',token):raise ValueError('Enter a token without spaces or control characters')
+            encrypted=credential_cipher.encrypt(token.encode('utf-8')).decode('ascii')
+            if row:row.ciphertext=encrypted
+            else:db.session.add(ValidatorCredential(user_id=current_user.id,slot=slot,endpoint=endpoint,ciphertext=encrypted))
+            db.session.commit();return jsonify(ok=True)
+        except ValueError as exc:return jsonify(error=str(exc)),400
 
     def proxy():
         conn=http.client.HTTPConnection(core_address[0], core_address[1], timeout=900 if request.path.endswith('/export/finish') else 90)

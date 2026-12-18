@@ -8,7 +8,7 @@ import SettingField from './ui/SettingField.vue'
 import UiAccordion from './ui/UiAccordion.vue'
 import { embeddingMetrics, mathOperations, mathOperationGroups } from './validator-math.js'
 import { nodeLabel, validatorNodes } from './validator-nodes.js'
-import { presetFor, readPresetFields, updatePresetField } from './inference-presets.js'
+import { presetFor, readPresetFields, updatePresetField, nodeCredentialEnvName } from './inference-presets.js'
 import ApiRequestAdvanced from './ApiRequestAdvanced.vue'
 const CodeEditor=defineAsyncComponent(()=>import('./CodeEditor.vue'))
 const props=defineProps({node:{type:Object,required:true},needsParse:Boolean})
@@ -63,7 +63,12 @@ function setPreset(field,value){const changes=updatePresetField(props.node,field
         <UiAccordion title="Advanced request" description="Method, JSON body, and response check"><ApiRequestAdvanced :node="node" @update="(id,key,value)=>emit('update',id,key,value)"/></UiAccordion>
       </template>
       <ApiRequestAdvanced v-else :node="node" @update="(id,key,value)=>emit('update',id,key,value)"/>
-      <p class="inspector-section__hint">Requests run from your browser. Cloud API keys are entered when running checks and are not saved. URLs and request bodies are saved with the project.</p>
+      <p class="inspector-section__hint">Requests run from your browser. Keys can be saved to your account; URLs and request bodies are saved with the project.</p>
+    </template>
+    <template v-if="['api','embedding','cross_encoder'].includes(node.kind)">
+      <template v-if="node.kind==='api' && ['openai','gemini','claude'].includes(node.api_provider)"><p class="inspector-section__hint">An API key is required. Save it to your account below, or enter it only for this session. It is not saved in the graph.</p></template>
+      <template v-else><SettingField :id="`auth-mode-${node.id}`" label="Authentication" help="Choose the token header required by this service. The token is entered when running the validator and is not saved in the graph."><select :id="`auth-mode-${node.id}`" :value="node.auth_mode || 'none'" class="field" @change="set('auth_mode',$event.target.value)"><option value="none">None</option><option value="bearer">Bearer token</option><option value="api_key">X-API-Key</option></select></SettingField><p v-if="node.auth_mode && node.auth_mode!=='none'" class="inspector-section__hint">Enter the token when running checks. For checkpoint validation, set the worker environment variable <code>{{ nodeCredentialEnvName(node.id) }}</code>.</p></template>
+      <slot name="credentials"/>
     </template>
     <div v-if="node.kind==='expression'" class="inspector-expression"><div class="inspector-section__field-label">Expression</div><CodeEditor :model-value="node.expression" :label="`${node.name} expression`" initial-language="javascript" expression :max-length="2000" placeholder-text="output.items.length > 0" @update:model-value="set('expression',$event)"/><label class="validator-expression__checkbox"><input :checked="node.requires_json" type="checkbox" @change="set('requires_json',$event.target.checked)"/> Require parsed JSON</label><p class="inspector-section__hint">When enabled, this check is skipped if JSON parsing fails.</p></div>
     <p v-if="['parse_json','all','any','not'].includes(node.kind)" class="inspector-section__hint">No additional settings for this node.</p>

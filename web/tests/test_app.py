@@ -949,6 +949,17 @@ class ProjectAPITest(unittest.TestCase):
         self.assertEqual(self.request('PUT',path,{'revision':1,'definition':{**draft,'edges':[{'from':'missing','to':'n1','when':'always'}]}})[0],400)
         self.assertEqual(self.request('PUT',path,{'revision':1,'definition':{'graph':1,'steps':[],'edges':[]}})[1]['revision'],2)
 
+    def test_validator_authentication_configuration_round_trips_without_secrets(self):
+        from llmtron import validators
+        graph={'graph':1,'steps':[{'id':'remote','name':'Custom','kind':'api','x':0,'y':0,'api_url':'http://localhost:8000','api_method':'POST','api_body':'{}','api_expression':'true','auth_mode':'bearer'},{'id':'result','name':'Result','kind':'result','x':300,'y':0}],'edges':[{'from':'source','to':'remote','when':'always'},{'from':'remote','to':'result','when':'always'}]}
+        self.assertEqual(validators.validate_definition(graph)['steps'][0]['auth_mode'],'bearer')
+        validators.validate_draft(graph)
+        bad={**graph,'steps':[{**graph['steps'][0],'auth_mode':'token secret'},graph['steps'][1]]}
+        with self.assertRaises(ValueError): validators.validate_draft(bad)
+        with self.assertRaises(ValueError): validators.validate_definition(bad)
+        cloud={**graph,'steps':[{**graph['steps'][0],'api_provider':'openai'},graph['steps'][1]]}
+        with self.assertRaises(ValueError): validators.validate_draft(cloud)
+
     def test_shared_validator_library_round_trip_and_conflicts(self):
         graph={'graph':1,'source':{'x':40,'y':160},'steps':[{'id':'check','kind':'regex','name':'Check','pattern':'','flags':'i','x':300,'y':160}], 'edges':[]}
         base='/api/v1/validator-library'

@@ -9,9 +9,44 @@ export const inferencePresets={
   claude:{label:'Anthropic Claude',url:'https://api.anthropic.com/v1/messages',body:json({model:'YOUR_MODEL',max_tokens:256,messages:[{role:'user',content:prompt}]}),expression:match("response.content.filter(part => part.type === 'text').map(part => part.text).join('')"),auth:true},
 }
 export function presetFor(node){return inferencePresets[node.api_provider] || null}
-export function requestHeaders(provider,url,key){
+export function credentialRequirements(steps){
+  const entries=new Map()
+  for(const step of steps || []){
+    if(step.kind==='api' && inferencePresets[step.api_provider]?.auth){
+      const id=step.api_provider
+      entries.set(id,{id,label:`${inferencePresets[id].label} API key`,endpoint:step.api_url || inferencePresets[id].url})
+    }else if(['api','embedding','cross_encoder'].includes(step.kind) && step.auth_mode && step.auth_mode!=='none'){
+      const id=`node:${step.id}`
+      entries.set(id,{id,label:`${step.name} token`,endpoint:step.kind==='api'?step.api_url:step.score_url})
+    }
+  }
+  return [...entries.values()]
+}
+export function nodeCredentialEnvName(id){return `LLM_TRON_VALIDATOR_NODE_${Array.from(id,c=>c.charCodeAt(0).toString(16).padStart(2,'0')).join('').toUpperCase()}_KEY`}
+export function credentialScope(item,projectId){
+  const providerOrigins={openai:'https://api.openai.com',gemini:'https://generativelanguage.googleapis.com',claude:'https://api.anthropic.com'}
+  if(Object.hasOwn(providerOrigins,item.id))return {slot:`provider:${item.id}`,endpoint:providerOrigins[item.id]}
+  if(!/^node:[A-Za-z0-9_-]{1,60}$/.test(item.id) || !/^[1-9][0-9]*$/.test(String(projectId)))return null
+  try{const url=new URL(item.endpoint);if(!['http:','https:'].includes(url.protocol) || url.username || url.password || url.hash)return null;return {slot:`project:${projectId}:${item.id}`,endpoint:url.href}}catch{return null}
+}
+const credentialBindings=new WeakMap()
+export function bindCredentialScope(values,id,scope){
+  let bindings=credentialBindings.get(values)
+  if(!bindings){bindings=new Map();credentialBindings.set(values,bindings)}
+  const signature=scope && JSON.stringify(scope),previous=bindings.get(id)
+  if(previous && previous!==signature)delete values[id]
+  bindings.set(id,signature)
+}
+export function requestHeaders(provider,url,key,authMode='none'){
   const headers={}
-  if(!['openai','gemini','claude'].includes(provider))return headers
+  if(!['openai','gemini','claude'].includes(provider)){
+    if(authMode==='none' || !authMode)return headers
+    if(!['bearer','api_key'].includes(authMode))throw Error('Choose a supported authentication method')
+    if(typeof key!=='string' || !key.trim() || /[\r\n]/.test(key))throw Error('Enter the token before running checks')
+    if(authMode==='bearer')headers.Authorization=`Bearer ${key.trim()}`
+    else headers['x-api-key']=key.trim()
+    return headers
+  }
   const hosts={openai:'api.openai.com',gemini:'generativelanguage.googleapis.com',claude:'api.anthropic.com'}
   if(url.protocol!=='https:' || url.hostname!==hosts[provider] || (url.port && url.port!=='443'))throw Error('Provider credentials can only be sent to its official HTTPS endpoint')
   if(typeof key!=='string' || !key.trim() || /[\r\n]/.test(key))throw Error('Enter the API key before running checks')
