@@ -13,3 +13,11 @@ const branching={steps:[{id:'a',kind:'regex'},{id:'r',kind:'result'},{id:'b',kin
 const bubbles=advisoryResults(branching,[{status:'fail'},{status:'pass'},{status:'metric',value:2},{status:'pass'},{status:'fail'}])
 assert.deepEqual(bubbles.map(x=>x.step.id),['c','d'])
 assert.deepEqual(bubbles.map(x=>x.check.status),['pass','fail'])
+const {definitionSignature,loadEvaluationExamples}=await import('../src/validator-results.js')
+assert.equal(definitionSignature({steps:[{id:'a',x:1,y:3}],source:{x:0,y:0}}),definitionSignature({steps:[{y:99,id:'a',x:5}],source:{x:30,y:40}}))
+assert.notEqual(definitionSignature({steps:[{id:'a',pattern:'a'}]}),definitionSignature({steps:[{id:'a',pattern:'b'}]}))
+const requested=[]
+const api=async url=>{requested.push(url);const page=Number(new URL('http://test'+url).searchParams.get('page'));return {total:45,result_hash:'same',examples:Array.from({length:Math.min(20,45-(page-1)*20)},(_,i)=>({example_id:(page-1)*20+i+1}))}}
+const loaded=await loadEvaluationExamples(api,'/examples')
+assert.equal(loaded.examples.length,45);assert.equal(loaded.examples[44].example_id,45);assert.equal(requested.length,3)
+await assert.rejects(()=>loadEvaluationExamples(async url=>{const page=await api(url);return {...page,result_hash:url.includes('page=2')?'changed':'same'}},'/examples'),/changed/)

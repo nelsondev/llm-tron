@@ -61,10 +61,8 @@ onBeforeUnmount(()=>{serial++;clearTimeout(timer)})
  </template><p v-else-if="!loading && data && !data.total" class="text-sm text-[#aaa3b3]">No examples match your search.</p>
  </div>
  <div v-show="tab==='validator'" id="evaluation-review-panel-validator" role="tabpanel" aria-labelledby="evaluation-review-tab-validator" class="dialog-tab-panel">
- <div class="comparison-review__navigation"><button type="button" class="btn-secondary" :disabled="loading || pendingSearch || page<=1" @click="page--">Previous page</button><span>Page {{ page }} of {{ totalPages }} · {{ data?.total ?? 0 }} examples</span><button type="button" class="btn-secondary" :disabled="loading || pendingSearch || page>=totalPages" @click="page++">Next page</button></div>
- <p class="text-xs leading-relaxed text-[#aaa3b3]">Results cover this page of examples. Filters apply to {{ hasBase ? 'adapter' : 'model' }} results.</p>
- <p v-if="!examples.length" class="text-xs text-[#aaa3b3]">No examples are loaded for these filters.</p>
- <ValidatorWorkbench v-if="examples.length && validatorOpened" ref="workbench" :key="`${task.id}-${page}-${debounced}`" :project-id="projectId" :task-id="task.id" :result-hash="task.result_hash" :evaluation="evaluationPage" :api="api" :confirm-removal="confirmRemoval"/>
+ <p class="text-xs leading-relaxed text-[#aaa3b3]">Results cover the whole evaluation. Filters apply to {{ hasBase ? 'adapter' : 'model' }} results.</p>
+ <ValidatorWorkbench v-if="validatorOpened" ref="workbench" :key="task.id" :project-id="projectId" :task-id="task.id" :result-hash="task.result_hash" :evaluation="evaluationPage" :api="api" :confirm-removal="confirmRemoval"/>
  </div>
 </div>
 </template>

@@ -1,7 +1,7 @@
 <script setup>
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import UiAccordion from './ui/UiAccordion.vue'
-import { resultFor, resultCounts, advisoryResults } from './validator-results.js'
+import { resultFor, resultCounts, advisoryResults, definitionSignature, loadEvaluationExamples } from './validator-results.js'
 import ValidatorInspector from './ValidatorInspector.vue'
 import ValidatorFlow from './ValidatorFlow.vue'
 import ValidatorTestPanel from './ValidatorTestPanel.vue'
@@ -24,9 +24,10 @@ kinds.push(...valueNodeKinds.map(kind=>[kind,({example_value:'Example field',tex
 const requiredProviders=computed(()=>[...new Set(steps.value.filter(step=>step.kind==='api' && inferencePresets[step.api_provider]?.auth).map(step=>step.api_provider))])
 const missingKeys=computed(()=>requiredProviders.value.some(provider=>!apiKeys.value[provider]?.trim()))
 const hasApi=computed(()=>steps.value.some(step=>['api','embedding','cross_encoder'].includes(step.kind)))
-const examples=computed(()=>Array.isArray(props.evaluation.examples)?props.evaluation.examples:[])
+const examples=ref([]), examplesLoading=ref(false), analysisState=ref(''), analysisHash=ref(''), resultsPage=ref(1)
+const analysisPath=computed(()=>`/projects/${props.projectId}/tasks/${props.taskId}/validator-analyses`)
 const hasBase=computed(()=>!!props.evaluation.base_aggregate)
-const canRun=computed(()=>draftReady.value && !validation.value && examples.value.length>0 && (!hasApi.value || (apiApproved.value && !missingKeys.value)) && !running.value)
+const canRun=computed(()=>draftReady.value && !examplesLoading.value && !validation.value && examples.value.length>0 && (!hasApi.value || (apiApproved.value && !missingKeys.value)) && !running.value)
 const hasResults=computed(()=>!!results.value)
 defineExpose({running,canRun,hasResults,run,stop})
 const selectedIndex=computed(()=>steps.value.findIndex(step=>step.id===selectedId.value))
@@ -84,7 +85,9 @@ const finalResult=(row,side='adapter')=>resultFor(shownDefinition.value,row?.[si
 const finalCounts=computed(()=>({adapter:resultCounts(shownDefinition.value,shownResults.value,'adapter'),base:resultCounts(shownDefinition.value,shownResults.value,'base')}))
 const advisory=(row)=>advisoryResults(shownDefinition.value,row?.adapter)
 const resultName=computed(()=>shownDefinition.value.steps.find(step=>step.kind==='result')?.name || 'Result')
-const visibleRows=computed(()=>(shownResults.value || []).filter(row=>filter.value==='all' || finalResult(row).status===filter.value))
+const filteredRows=computed(()=>(shownResults.value || []).filter(row=>filter.value==='all' || finalResult(row).status===filter.value))
+const resultPages=computed(()=>Math.max(1,Math.ceil(filteredRows.value.length/20)))
+const visibleRows=computed(()=>filteredRows.value.slice((resultsPage.value-1)*20,resultsPage.value*20))
 const exampleMap=computed(()=>new Map(examples.value.map(item=>[item.example_id,item])))
 const statusText=c=>c?.status==='metric' ? `Measured: ${c.value}` : ({pass:'Passed',fail:'Failed',error:'Error',skipped:'Skipped'}[c?.status] || 'Unavailable')
 const outputPreview=row=>String(exampleMap.value.get(row.example_id)?.output || 'Output unavailable').replace(/\s+/g,' ').slice(0,160)
@@ -122,14 +125,15 @@ function organize(heights={}){const layout=autoLayout(steps.value,edges.value,he
 function removeStep(id=selectedId.value){const index=steps.value.findIndex(s=>s.id===id);if(index<0 || steps.value[index].kind==='result')return;const removed=steps.value[index].id;steps.value.splice(index,1);edges.value=edges.value.filter(e=>e.from!==removed && e.to!==removed);selectedId.value=steps.value[Math.min(index,steps.value.length-1)]?.id || ''}
 function stop(){token++;clearTimeout(timer);clearTimeout(timeout);if(worker){worker.terminate();worker=null}running.value=false}
 function run(){
-  stop();results.value=null;error.value=''
-  if(validation.value || !examples.value.length || (hasApi.value && !apiApproved.value))return
+  stop();error.value='';analysisState.value=''
+  if(examplesLoading.value || validation.value || !examples.value.length || (hasApi.value && (!apiApproved.value || missingKeys.value)))return
   const runToken=token;running.value=true;progress.value=null
+  const definition=JSON.parse(JSON.stringify(cleanDefinition.value))
   worker=new Worker(new URL('./validator-worker.js',import.meta.url),{type:'module'})
-  worker.onmessage=event=>{if(runToken!==token)return;if(event.data.progress){progress.value=event.data.progress;return}clearTimeout(timeout);worker.terminate();worker=null;running.value=false;if(event.data.error)error.value=event.data.error;else results.value=event.data.results}
+  worker.onmessage=async event=>{if(runToken!==token)return;if(event.data.progress){progress.value=event.data.progress;return}clearTimeout(timeout);worker.terminate();worker=null;if(event.data.error){running.value=false;error.value=event.data.error;return}const calculated=event.data.results;results.value=calculated;analysisState.value='Saving results…';try{await props.api(analysisPath.value,{method:'POST',body:JSON.stringify({name:`Project validator · revision ${revision.value}`,definition,results:calculated,result_hash:analysisHash.value})});if(runToken===token)analysisState.value='Saved for this evaluation'}catch(e){if(runToken===token)analysisState.value=`Results could not be saved: ${e.message}`}finally{if(runToken===token)running.value=false}}
   worker.onerror=()=>{if(runToken!==token)return;stop();error.value='The isolated validator engine could not start. Try again.'}
   timeout=setTimeout(()=>{if(runToken!==token)return;stop();error.value=hasApi.value ? 'Analysis timed out. Try fewer examples or check the API service.' : 'Analysis timed out. Simplify the expression or regular expression and try again.'},hasApi.value ? Math.min(3600000,30000+examples.value.length*(hasBase.value?2:1)*steps.value.filter(step=>['api','embedding','cross_encoder'].includes(step.kind)).length*61000) : 30000)
-  worker.postMessage({definition:JSON.parse(JSON.stringify(cleanDefinition.value)),evaluation:JSON.parse(JSON.stringify(props.evaluation)),credentials:{...apiKeys.value}})
+  worker.postMessage({definition,evaluation:JSON.parse(JSON.stringify({...props.evaluation,examples:examples.value})),credentials:{...apiKeys.value}})
 }
 function stopTest(message='Test stopped.'){
   testToken++;clearTimeout(testTimer);clearTimeout(testDeadline);testWorker?.terminate();testWorker=null
@@ -173,7 +177,7 @@ function schedule(){
   if(props.library){
     if(!draftReady.value)return
     dirty++;saveError.value='';saveState.value='Saving…';clearTimeout(saveTimer);saveTimer=setTimeout(flushDraft,600)
-  }else{stop();results.value=null;timer=setTimeout(run,350)}
+  }else{if(!draftReady.value || examplesLoading.value)return;stop();results.value=null;timer=setTimeout(run,350)}
 }
 async function flushDraft(){
   clearTimeout(saveTimer)
@@ -189,26 +193,49 @@ async function flushDraft(){
   }catch(e){saveState.value='Not saved';saveError.value=e.message}
   finally{saveInFlight=false}
 }
+async function loadEvaluation(){
+  examplesLoading.value=true;error.value='';analysisState.value=''
+  try{
+    const endpoint=`/projects/${props.projectId}/tasks/${props.taskId}/examples`
+    const {examples:loaded,hash,total}=await loadEvaluationExamples(props.api,endpoint)
+    if(disposed)return
+    examples.value=loaded;analysisHash.value=hash
+    const list=await props.api(analysisPath.value)
+    const candidates=(list.analyses || []).filter(item=>item.result_hash===hash && item.name?.startsWith('Project validator · revision ')).slice(0,10)
+    const signature=definitionSignature(cleanDefinition.value)
+    for(const candidate of candidates){
+      const saved=await props.api(`${analysisPath.value}/${candidate.id}`)
+      if(disposed)return
+      if(saved.engine_version==='llmtron-validator-graph-v1/quickjs-0.31.0' && definitionSignature(saved.definition)===signature && Array.isArray(saved.results) && saved.results.length===total && saved.results.every((row,i)=>row.example_id===loaded[i].example_id)){
+        results.value=saved.results;analysisState.value='Saved for this evaluation';return
+      }
+    }
+    analysisState.value=candidates.length ? 'Validator changed · run checks again' : ''
+    if(!validation.value && !hasApi.value){examplesLoading.value=false;schedule()}
+  }catch(e){if(!disposed)error.value=e.message || 'Could not load evaluation results.'}
+  finally{if(!disposed)examplesLoading.value=false}
+}
 async function loadValidator(){
   try{
     const data=await props.api(`/projects/${props.projectId}/validator`)
     if(disposed)return
     const graph=toGraph(data.definition);steps.value=graph.steps;edges.value=graph.edges;source.value=graph.source;revision.value=data.revision;dirty=0;persisted=0;saveError.value=''
     await nextTick();if(disposed)return;draftReady.value=true;saveState.value='Saved'
-    if(!props.library)schedule()
+    if(!props.library)await loadEvaluation()
   }catch(e){if(!disposed){saveState.value='Could not load';saveError.value=e.message}}
 }
 watch(()=>[testDraft.value.input,testDraft.value.output,testDraft.value.reference],()=>{if(!testState.value.running && Object.keys(testState.value.checks).length)testState.value={running:false,waiting:false,message:'Sample changed; run the test again.',error:'',node:'',edges:[],checks:{}}})
-watch(filter,()=>{expanded.value=[]})
+watch(filter,()=>{expanded.value=[];resultsPage.value=1})
+watch(resultsPage,()=>{expanded.value=[]})
 watch([steps,edges,source],()=>{if(testState.value.running)stopTest('Graph changed; run the test again.');else if(Object.keys(testState.value.checks).length)testState.value={running:false,waiting:false,message:'Graph changed; run the test again.',error:'',node:'',edges:[],checks:{}};if(selectedId.value && selectedId.value!=='source' && !steps.value.some(step=>step.id===selectedId.value))selectedId.value='';schedule()},{deep:true})
-watch(()=>props.resultHash,schedule)
+
 onMounted(loadValidator)
 onBeforeUnmount(()=>{stopTest('');testDraft.value.keys={};apiKeys.value={};clearTimeout(saveTimer);if(props.library && dirty>persisted)void flushDraft();disposed=true;stop()})
 
 </script>
 <template>
 <section class="validator-workbench" :class="{'validator-workbench--library': library}">
-  <div v-if="!library" class="validator-workbench__heading"><div><p class="eyebrow">PROJECT VALIDATOR</p><h3>Evaluation checks</h3><p>Revision {{ revision }} · current page · temporary results</p></div></div>
+  <div v-if="!library" class="validator-workbench__heading"><div><p class="eyebrow">PROJECT VALIDATOR</p><h3>Evaluation checks</h3><p>Revision {{ revision }} · entire evaluation<span v-if="analysisState"> · {{ analysisState }}</span></p></div></div>
   <p v-if="error" role="alert" class="validator-workbench__error">{{ error }}</p>
   <p v-if="saveError" role="alert" class="validator-workbench__error">{{ saveError }} <button v-if="library && draftReady && !saveError.includes('another tab')" type="button" class="underline" @click="flushDraft">Retry</button><button v-else-if="saveError.includes('another tab')" type="button" class="underline" @click="draftReady=false;loadValidator()">Reload and discard local edits</button><button v-else-if="!draftReady" type="button" class="underline" @click="loadValidator">Retry</button></p>
   <template v-if="draftReady">
@@ -223,24 +250,25 @@ onBeforeUnmount(()=>{stopTest('');testDraft.value.keys={};apiKeys.value={};clear
     <ValidatorLibraryDialog v-if="library && graphLibraryOpen" :api="api" :definition="graphSnapshot()" @close="graphLibraryOpen=false" @load="chooseLibraryGraph"/>
     <StandardDialog v-if="library && graphCandidate" title="Replace project graph?" eyebrow="Import graph" @close="graphCandidate=null"><div class="graph-import-confirm"><p>Loading <strong>{{ graphCandidate.label }}</strong> replaces this project’s current validator and saves the imported graph here.</p><p>{{ graphCandidate.definition.steps.length }} nodes · {{ graphCandidate.definition.edges.length }} connections</p><p>Review any expressions, API addresses, and request bodies before running checks. Graphs may contain service settings.</p></div><template #actions><button type="button" class="btn-secondary" @click="graphCandidate=null">Cancel</button><button type="button" class="btn-primary" @click="applyCandidate">Replace graph</button></template></StandardDialog>
     <div v-if="!library && hasApi && !validation" class="validator-workbench__notice validator-api-consent"><div><strong>External validation</strong><p>Checks may send evaluation inputs, outputs, and references from your browser to the configured services. API keys stay in this page's memory and are not saved.</p><label v-for="provider in requiredProviders" :key="provider" class="label">{{ inferencePresets[provider].label }} API key<input v-model="apiKeys[provider]" type="password" class="field" autocomplete="off" :aria-label="`${inferencePresets[provider].label} API key`"/></label><p v-if="requiredProviders.includes('claude')">Claude browser access may depend on your Anthropic organization settings.</p></div><label class="validator-api-consent__approval"><input v-model="apiApproved" type="checkbox"/> Allow these requests</label></div>
-    <p v-if="!library && validation" class="text-xs text-[#aaa3b3]">{{ validation }} <RouterLink :to="`/projects/${projectId}/validator`" class="text-violet-300 underline">Edit validator</RouterLink></p><p v-else-if="!library && running" role="status" class="text-xs text-[#aaa3b3]">Analyzing saved outputs<span v-if="progress"> · {{ progress.completed }} / {{ progress.total }} examples</span>…</p>
+    <p v-if="!library && examplesLoading" role="status" class="text-xs text-[#aaa3b3]">Loading evaluation examples…</p><p v-if="!library && validation" class="text-xs text-[#aaa3b3]">{{ validation }} <RouterLink :to="`/projects/${projectId}/validator`" class="text-violet-300 underline">Edit validator</RouterLink></p><p v-else-if="!library && running" role="status" class="text-xs text-[#aaa3b3]">Analyzing saved outputs<span v-if="progress"> · {{ progress.completed }} / {{ progress.total }} examples</span>…</p>
 
   </template>
   <template v-if="shownResults">
     <div class="validator-overview">
-      <div><strong>Validator results</strong><p>{{ resultName }} · current page</p></div>
+      <div><strong>Validator results</strong><p>{{ resultName }} · {{ shownResults.length }} examples</p></div>
       <div v-for="side in (hasBase ? ['base','adapter'] : ['adapter'])" :key="side" class="validator-overview__side">
         <span>{{ hasBase ? (side==='base' ? 'Starting model' : 'Adapter') : 'Model' }}</span>
         <strong><span class="validator-overview__passed">{{ finalCounts[side].pass }} passed</span><span aria-hidden="true"> · </span><span class="validator-overview__failed">{{ finalCounts[side].fail }} failed</span></strong>
         <small v-if="finalCounts[side].error || finalCounts[side].skipped || finalCounts[side].metric || finalCounts[side].unavailable">{{ finalCounts[side].error + finalCounts[side].skipped + finalCounts[side].metric + finalCounts[side].unavailable }} other outcomes</small>
       </div>
     </div>
-    <div class="validator-result-heading"><h4>Examples <span>{{ visibleRows.length }}</span></h4><label class="label"><span class="sr-only">Filter by {{ hasBase ? 'adapter' : 'model' }} result</span><select v-model="filter" class="field"><option value="all">All examples</option><option value="pass">Passed</option><option value="fail">Failed</option><option value="error">Error</option><option value="skipped">Skipped</option><option value="metric">Measured</option><option value="unavailable">Unavailable</option></select></label></div>
+    <div class="validator-result-heading"><h4>Examples <span>{{ filteredRows.length }}</span></h4><label class="label"><span class="sr-only">Filter by {{ hasBase ? 'adapter' : 'model' }} result</span><select v-model="filter" class="field"><option value="all">All examples</option><option value="pass">Passed</option><option value="fail">Failed</option><option value="error">Error</option><option value="skipped">Skipped</option><option value="metric">Measured</option><option value="unavailable">Unavailable</option></select></label></div>
     <p v-if="!visibleRows.length" class="text-xs text-[#aaa3b3]">No examples match this filter.</p>
     <UiAccordion v-for="(row,index) in visibleRows" :key="`${row.example_id}-${index}`" :title="`Example #${row.example_id}`" :description="outputPreview(row)" @toggle="$event.target.open ? expanded.push(index) : expanded=expanded.filter(x=>x!==index)">
       <template #summary><div class="validator-result-badges"><span v-if="hasBase" class="validator-result-badge" :class="`validator-result-badge--${finalResult(row,'base').status}`">Base · {{ statusText(finalResult(row,'base')) }}</span><span class="validator-result-badge" :class="`validator-result-badge--${finalResult(row).status}`">{{ hasBase ? 'Adapter · ' : '' }}{{ statusText(finalResult(row)) }}</span><span v-for="item in advisory(row)" :key="item.step.id" class="validator-result-badge validator-result-badge--advisory" :class="`validator-result-badge--${item.check.status}`" :title="item.check.message">{{ item.step.name }} · {{ statusText(item.check) }}</span></div></template>
       <template v-if="expanded.includes(index)"><div v-if="exampleMap.get(row.example_id)" class="validator-example"><p><strong>Input</strong> {{ exampleMap.get(row.example_id).input }}</p><p v-if="hasBase"><strong>Starting model</strong> {{ exampleMap.get(row.example_id).base?.output }}</p><p><strong>{{ hasBase ? 'Adapter' : 'Model output' }}</strong> {{ exampleMap.get(row.example_id).output }}</p></div><details class="validator-check-details"><summary>Inspect individual checks</summary><div v-for="(step,i) in shownDefinition.steps" :key="step.id" class="validator-example__checks"><strong>{{ step.name }}</strong><p v-if="hasBase">Starting model: {{ statusText(row.base?.[i]) }}<span v-if="row.base?.[i]?.message"> · {{ row.base[i].message }}</span></p><p>{{ hasBase ? 'Adapter' : 'Model' }}: {{ statusText(row.adapter?.[i]) }}<span v-if="row.adapter?.[i]?.message"> · {{ row.adapter[i].message }}</span></p></div></details></template>
     </UiAccordion>
+    <div v-if="resultPages>1" class="comparison-review__navigation"><button type="button" class="btn-secondary" :disabled="resultsPage<=1" @click="resultsPage--">Previous</button><span>Page {{ resultsPage }} of {{ resultPages }}</span><button type="button" class="btn-secondary" :disabled="resultsPage>=resultPages" @click="resultsPage++">Next</button></div>
     <details class="validator-check-details"><summary>Check breakdown and graph definition</summary><div class="validator-summary"><div v-for="item in summary" :key="item.step.id" class="validator-summary__item"><div><p class="text-sm font-semibold">{{ item.step.name }}</p><p class="mt-1 text-xs text-[#aaa3b3]">{{ kinds.find(k=>k[0]===item.step.kind)?.[1] }}</p></div><div v-for="side in (hasBase ? ['base','adapter'] : ['adapter'])" :key="side" class="validator-summary__counts"><strong>{{ hasBase ? (side==='base' ? 'Starting model' : 'Adapter') : 'Model' }}</strong><span>{{ item.counts[side].pass }} passed · {{ item.counts[side].fail }} failed</span><span v-if="item.counts[side].error || item.counts[side].skipped">{{ item.counts[side].error }} errors · {{ item.counts[side].skipped }} skipped</span><span v-if="item.counts[side].metric">{{ item.counts[side].metric }} measured · mean {{ Number(item.counts[side].mean.toPrecision(5)) }}</span></div></div></div><details class="run-loss-table"><summary>Graph definition · revision {{ revision }}</summary><pre class="max-h-64 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-[#111018] p-3 text-xs">{{ JSON.stringify(shownDefinition,null,2) }}</pre></details></details>
   </template>
 </section>
