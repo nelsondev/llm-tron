@@ -83,3 +83,9 @@ Open the app over HTTPS, create the administrator account, and choose account cr
 There is no email-based password reset. To avoid lockout, preserve the persistent account database, session secret, and administrator credentials; recovery from a lost administrator password requires a deliberate backed-up maintenance procedure. Do not delete the account database to reset a password, since that would reopen initial setup. `LLM_TRON_SECURE_COOKIES=0` is only appropriate for isolated local HTTP development.
 
 The deployment readiness probe for the account-enabled gateway is `/healthz`; `/api/v1/projects` requires an authenticated browser session. Inspect active and queued work before changing the app image or probes.
+
+## Validator and checkpoint-check rollout — 2026-12-18
+
+The locally built `v1.0` images from source commit `857dac23262c2ff8561d52c26847f4171d043d5d` were pushed to GHCR and deployed. The web deployment in namespace `llm-tron` uses `ghcr.io/nelsondev/llm-tron/web@sha256:2af7ee57a91c5247c66a2c556035c3c66bdef03f5d85e4d33e4fe2f63b16638e` with the existing `llm-tron-fresh-data` PVC. The NVIDIA worker on Gerald uses `ghcr.io/nelsondev/llm-tron/worker@sha256:d21379ed52ee11d10f53eac78db72113bc1d7e08770ebf59c5b0958afc2890e3`, the existing `/work` volume, and its prior environment overrides and GPU access. The stopped `llm-tron-worker-before-857dac2` container is retained for rollback.
+
+The web rollout and health endpoint passed, the worker reconnected and advertised `checkpoint_validator_v1`, and the packaged validator runtime passed a small synthetic graph check inside the running worker. CPU training-loop and isolated graph-runtime checks passed before deployment; no live GPU training run was started as part of this rollout. Checkpoint graph validation is opt-in and may increase training time and GPU memory use. The web and worker images are both published under `v1.0`; this rollout did not create a new release tag.
