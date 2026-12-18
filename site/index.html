@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#0b100f">
+  <meta name="description" content="LLM-Tron is a self-hosted workspace for preparing data, fine-tuning language models, and evaluating the results.">
+  <title>LLM-Tron — Your models. Your workspace.</title>
+  <link rel="stylesheet" href="./styles.css">
+  <script src="./site.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="header"><div class="wrap nav">
+  <a class="brand" href="#top" aria-label="LLM-Tron home"><span class="brand-mark">✳</span><span>LLM<span class="brand-light">-TRON</span></span></a>
+  <nav aria-label="Main navigation"><a href="#workflow">Workflow</a><a href="#architecture">Architecture</a><a href="#quick-start">Quick start</a><a href="#docs">Docs</a></nav>
+  <a class="nav-github" href="https://github.com/nelsondev/llm-tron">GitHub <span aria-hidden="true">↗</span></a>
+</div></header>
+<main id="main">
+<section class="hero wrap" id="top">
+  <div class="hero-copy"><div class="eyebrow"><span class="status-dot"></span> OPEN SOURCE <span class="slash">/</span> SELF-HOSTED</div>
+    <h1>Make a model<br><em>your own.</em></h1>
+    <p class="hero-lede">From first examples to a finished adapter. LLM-Tron brings data, fine-tuning, and evaluation together in one workspace.</p>
+    <p class="hero-note">Run the interface where it’s convenient. Connect a GPU worker wherever it lives.</p>
+    <div class="actions"><a class="button primary" href="#quick-start">Get started <span>↗</span></a><a class="button secondary" href="https://github.com/nelsondev/llm-tron">View on GitHub <span>↗</span></a></div>
+    <div class="hero-meta"><span><i></i> YOUR DATA, YOUR INFRASTRUCTURE</span><span>SUPERVISED LORA</span></div>
+  </div>
+  <div class="hero-visual" aria-label="Illustrative preview of an LLM-Tron workspace">
+    <div class="visual-caption"><span>THE WORKSPACE</span><span>ILLUSTRATIVE PREVIEW / 01</span></div>
+    <div class="app-window"><div class="app-top"><span class="app-logo">✳</span><b>LLM-TRON</b><span class="app-top-right"><i></i> Worker connected <span>●</span></span></div>
+      <div class="app-body"><aside class="app-sidebar"><span class="side-label">WORKSPACE</span><div class="side-active">▦ <span>Overview</span></div><div>▤ <span>Examples</span></div><div>◫ <span>Datasets</span></div><div>◇ <span>Training</span></div><div>◉ <span>Evaluations</span></div><div>▧ <span>Models & adapters</span></div><div class="side-bottom">⚙ <span>Settings</span></div></aside>
+      <div class="app-main"><div class="app-crumb">PROJECTS <span>/</span> FIELD NOTES</div><div class="app-title"><div><small>PROJECT OVERVIEW</small><h3>Field notes</h3><p>Prepare, train, and review in one place.</p></div><span class="app-pill">● &nbsp; Active</span></div>
+        <div class="mock-stats"><div><small>EXAMPLES</small><strong>1,248</strong><span>Working set</span></div><div><small>DATASETS</small><strong>03</strong><span>Saved versions</span></div><div><small>TRAINING</small><strong>08</strong><span>Runs & studies</span></div></div>
+        <div class="mock-panel"><div class="mock-panel-head"><div><small>TRAINING</small><h4>Validation loss</h4></div><span>Latest run &nbsp;⌄</span></div><div class="chart"><div class="chart-labels"><span>1.4</span><span>1.0</span><span>0.6</span><span>0.2</span></div><svg viewBox="0 0 450 150" preserveAspectRatio="none" role="img" aria-label="Illustrative decreasing validation loss curve"><path class="grid" d="M0 15H450 M0 55H450 M0 95H450 M0 135H450"/><path class="chart-fill" d="M0 25 C30 38 35 61 70 69 S115 84 155 91 S210 99 245 107 S310 111 345 119 S405 120 450 128 V150 H0Z"/><path class="chart-line" d="M0 25 C30 38 35 61 70 69 S115 84 155 91 S210 99 245 107 S310 111 345 119 S405 120 450 128"/></svg></div><div class="chart-axis"><span>0</span><span>STEPS →</span><span>1,000</span></div></div>
+        <div class="mock-bottom"><span><i></i> Workspace ready</span><span>VIEW RUN DETAILS ↗</span></div>
+      </div></div></div>
+    <div class="visual-foot"><span>01 / BUILD WITH CONTEXT</span><span>DATA → TRAIN → EVALUATE</span></div>
+  </div>
+</section>
+<div class="ticker"><div class="wrap ticker-inner"><span>ONE WORKSPACE</span><b>✳</b><span>YOUR DATA</span><b>✳</b><span>YOUR COMPUTE</span><b>✳</b><span>OPEN SOURCE</span><b>✳</b><span>BUILT FOR ITERATION</span></div></div>
+<section class="section wrap" id="workflow"><div class="section-heading"><div><div class="eyebrow"><span class="section-number">01 /</span> THE WORKFLOW</div><h2>From examples<br>to understanding.</h2></div><p>A practical place to move through the whole fine-tuning loop, with the details of each run close at hand.</p></div>
+  <div class="workflow-grid"><article class="workflow-card"><span class="card-num">01</span><div class="card-icon">▤</div><h3>Prepare your data</h3><p>Import or edit JSONL examples, then freeze dataset versions with training, validation, and test splits.</p><span class="card-tag">PROJECTS / DATASETS</span></article><article class="workflow-card"><span class="card-num">02</span><div class="card-icon">⌁</div><h3>Train & tune</h3><p>Register a pinned base model, run supervised LoRA training, and explore configurations with automatic studies.</p><span class="card-tag">LORA / AUTO TRAIN</span></article><article class="workflow-card"><span class="card-num">03</span><div class="card-icon">◎</div><h3>Evaluate the result</h3><p>Follow validation loss, compare outputs, and use visual validator graphs to inspect the behavior that matters.</p><span class="card-tag">EVALUATION / VALIDATORS</span></article><article class="workflow-card"><span class="card-num">04</span><div class="card-icon">↗</div><h3>Use what you make</h3><p>Chat with models, download adapters, or export a supported merged model for use with Transformers.</p><span class="card-tag">CHAT / EXPORT</span></article></div>
+  <div class="preview-strip"><div><span class="preview-index">A / RESULTS</span><div class="mini-chart"><svg viewBox="0 0 300 80" preserveAspectRatio="none" aria-hidden="true"><path d="M0 10 C45 20 38 39 80 42 S120 51 160 55 S230 64 300 68"/></svg></div><strong>See the shape of a run.</strong><p>Follow loss and inspect the outputs behind the numbers.</p></div><div><span class="preview-index">B / VALIDATORS</span><div class="mini-flow"><span>INPUT</span><i>→</i><span>CHECK</span><i>→</i><span>RESULT</span></div><strong>Make checks visible.</strong><p>Build a visual graph to examine evaluation results.</p></div><div><span class="preview-index">C / CHAT</span><div class="mini-chat"><span>Try a prompt with your model.</span><span>Compare how it responds ↗</span></div><strong>Put it into words.</strong><p>Explore responses in chat before taking an adapter further.</p></div><div class="preview-disclaimer">ILLUSTRATIVE CONCEPTS · NOT SCREENSHOTS</div></div>
+</section>
+<section class="architecture" id="architecture"><div class="wrap architecture-grid"><div><div class="eyebrow"><span class="section-number">02 /</span> FLEXIBLE BY DESIGN</div><h2>Your workspace.<br><em>Your compute.</em></h2><p class="architecture-copy">The interface and GPU worker don’t have to share a machine. Keep the app somewhere convenient and connect a worker on your network or a cloud GPU VM.</p><a class="text-link" href="https://github.com/nelsondev/llm-tron/blob/main/docs/WORKER.md">Explore worker setup <span>↗</span></a></div><div class="arch-diagram" aria-label="Diagram showing the GPU worker connecting outward to the web application"><div class="diagram-label">HOW IT CONNECTS <span>01 — 02</span></div><div class="diagram-nodes"><div class="diagram-node"><div class="node-icon">▦</div><small>01 / CONTROL</small><strong>Web app</strong><p>Projects, data<br>& results</p></div><div class="connection"><span>OUTWARD CONNECTION</span><div>←</div><small>HTTP / HTTPS</small></div><div class="diagram-node worker"><div class="node-icon">◇</div><small>02 / COMPUTE</small><strong>GPU worker</strong><p>Training, evaluation<br>& generation</p></div></div><div class="diagram-footer"><span><i></i> NO INBOUND WORKER PORT</span><span>RUNS ONE JOB AT A TIME</span></div></div></div></section>
+<section class="section wrap quick" id="quick-start"><div class="section-heading"><div><div class="eyebrow"><span class="section-number">03 /</span> QUICK START</div><h2>Get up and running.</h2></div><p>Start the app, connect a GPU worker, and make something your own. You’ll need Docker and an NVIDIA GPU host for the published worker image.</p></div>
+  <div class="steps"><article class="step"><div class="step-info"><span class="step-number">01</span><h3>Start the app</h3><p>Run the web container, then open <a href="http://127.0.0.1:8765">127.0.0.1:8765</a> and create the administrator account before exposing the app to others.</p><p>The named volume keeps your data between container restarts.</p></div><div class="codebox"><div class="codehead"><span>TERMINAL <span class="code-muted">/ APP HOST</span></span><button type="button" class="copy" data-copy="app-code">Copy <span>↗</span></button></div><pre><code id="app-code">docker run -d \
+  --name llm-tron \
+  --restart unless-stopped \
+  -p 127.0.0.1:8765:8765 \
+  -e LLM_TRON_TRAINING_ENABLED=1 \
+  -e LLM_TRON_SECURE_COOKIES=0 \
+  -v llm-tron-data:/data \
+  ghcr.io/nelsondev/llm-tron/web:v1.0</code></pre></div></article>
+  <article class="step"><div class="step-info"><span class="step-number">02</span><h3>Connect a worker</h3><p>On the GPU host, install a compatible NVIDIA driver, Docker, and NVIDIA Container Toolkit. Replace the example URL with an address the worker can reach.</p><p>For a remote worker, bind the app port to a reachable address. Use HTTP only on a trusted network; HTTPS is supported.</p></div><div class="codebox"><div class="codehead"><span>TERMINAL <span class="code-muted">/ GPU HOST</span></span><button type="button" class="copy" data-copy="worker-code">Copy <span>↗</span></button></div><pre><code id="worker-code">docker run -d \
+  --name llm-tron-worker \
+  --restart unless-stopped \
+  --gpus all \
+  -e LLM_TRON_URL=http://192.168.1.10:8765 \
+  -v llm-tron-worker:/work \
+  ghcr.io/nelsondev/llm-tron/worker:v1.0</code></pre></div></article>
+  <article class="step last"><div class="step-info"><span class="step-number">03</span><h3>Pair & begin</h3><p>Find the code in the worker logs. In the app, open <strong>Settings → Worker & GPU → Connect worker</strong>, enter the code, check the name, and approve it.</p><a class="text-link" href="https://github.com/nelsondev/llm-tron/blob/main/docs/WORKER.md">Read the worker guide <span>↗</span></a></div><div class="codebox compact"><div class="codehead"><span>TERMINAL <span class="code-muted">/ GPU HOST</span></span><button type="button" class="copy" data-copy="logs-code">Copy <span>↗</span></button></div><pre><code id="logs-code">docker logs llm-tron-worker</code></pre><div class="code-note">The worker stores its pairing credential in its work volume.</div></div></article></div>
+</section>
+<section class="docs-section" id="docs"><div class="wrap docs-grid"><div><div class="eyebrow"><span class="section-number">04 /</span> DOCUMENTATION</div><h2>Go a little deeper.</h2><p>Start with examples in a project, create a dataset version, and train against a pinned model. Review the results, then chat with or export the adapter.</p><p class="docs-note">Validation loss and exact matches are useful signals. Reviewing generated outputs still matters.</p></div><div class="docs-links"><a href="https://github.com/nelsondev/llm-tron/blob/main/docs/README.md"><span><small>01 / GET STARTED</small><strong>Deployment guide</strong><em>Networking, storage, accounts, and backups.</em></span><b>↗</b></a><a href="https://github.com/nelsondev/llm-tron/blob/main/docs/WORKER.md"><span><small>02 / CONNECT COMPUTE</small><strong>Worker guide</strong><em>Pairing, NVIDIA setup, and other hardware.</em></span><b>↗</b></a><a href="https://github.com/nelsondev/llm-tron/blob/main/docs/LLM_UNDERSTANDING.md"><span><small>03 / UNDER THE HOOD</small><strong>Implementation guide</strong><em>Architecture, capabilities, and limitations.</em></span><b>↗</b></a></div></div></section>
+</main><footer><div class="wrap footer-inner"><div><a class="brand" href="#top"><span class="brand-mark">✳</span><span>LLM<span class="brand-light">-TRON</span></span></a><p>A workspace for making models your own.</p></div><div class="footer-links"><a href="https://github.com/nelsondev/llm-tron">GitHub ↗</a><a href="https://github.com/nelsondev/llm-tron/blob/main/docs/README.md">Documentation ↗</a><a href="#top">Back to top ↑</a></div></div><div class="wrap footer-bottom"><span>OPEN SOURCE / SELF-HOSTED</span><span>BUILT FOR THE WORK IN BETWEEN.</span></div></footer>
+</body></html>
