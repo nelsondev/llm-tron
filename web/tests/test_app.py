@@ -512,6 +512,30 @@ class ProjectAPITest(unittest.TestCase):
         self.assertGreater(created['id'],max([manual['id'],*imported_ids]))
         self.assertEqual(self.request('GET',f"/api/v1/projects/{other['id']}/examples")[1]['examples'][0]['id'],other_example['id'])
 
+    def test_model_library_paginates_only_existing_adapters(self):
+        _,project=self.request('POST','/api/v1/projects',{'name':'Library','task_type':'text'})
+        pid=project['id']; base=f'/api/v1/projects/{pid}'
+        with database(Path(self.tmp.name)/'data.sqlite3') as db:
+            jobs.install(db)
+            db.execute("INSERT INTO versions(id,project_id,name,seed,sha256) VALUES (1,?,'v','1','hash')",(pid,))
+            for run_id in range(1,7):
+                db.execute("INSERT INTO runs(id,project_id,version_id,name,base_model,config,status) VALUES (?,?,1,?,'example/model','{}','completed')",(run_id,pid,f'Run {run_id}'))
+                db.execute("INSERT INTO job_attempts(id,run_id,lease_hash,state) VALUES (?,?,'hash','completed')",(run_id,run_id))
+                for name in ('adapter_config.json','adapter_model.safetensors'):
+                    if run_id==6: continue  # Pruned metadata
+                    path=Path(self.tmp.name)/'artifacts'/str(run_id)/'adapter'/name
+                    path.parent.mkdir(parents=True,exist_ok=True)
+                    if not (run_id==5 and name=='adapter_model.safetensors'): path.write_bytes(b'valid')
+                    db.execute('INSERT INTO job_artifacts(attempt_id,name,sha256,size) VALUES (?,?,?,?)',(run_id,'adapter/'+name,'hash',5 if run_id!=4 else 6))
+            db.execute('UPDATE runs SET deleted_at=CURRENT_TIMESTAMP WHERE id=3')
+        first=self.request('GET',base+'/model-library?page=1&page_size=1')[1]
+        second=self.request('GET',base+'/model-library?page=2&page_size=1')[1]
+        third=self.request('GET',base+'/model-library?page=3&page_size=1')[1]
+        self.assertEqual((first['total'],second['total'],third['total']),(2,2,2))
+        self.assertEqual([row['id'] for row in first['adapters']],[2])
+        self.assertEqual([row['id'] for row in second['adapters']],[1])
+        self.assertEqual(third['adapters'],[])
+
     @patch.dict(os.environ, {'LLM_TRON_WORKER_TOKEN':'worker', 'LLM_TRON_TRAINING_ENABLED':'1'})
     def test_merged_export_is_capability_gated_and_transfer_is_verified(self):
         import hashlib

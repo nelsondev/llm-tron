@@ -299,22 +299,29 @@ def handler_for(db_path):
                     require_project(db,pid);jobs.install(db);tasks.install(db)
                     if resource=='model-library' and method=='GET' and not identifier:
                         page,size=pagination(parse_qs(parsed.query)) or (1,12);size=min(size,50)
-                        total=db.execute("SELECT count(*) FROM runs WHERE project_id=? AND deleted_at IS NULL AND status='completed'",(pid,)).fetchone()[0]
-                        rows=db.execute("""SELECT r.id,r.name,r.base_model,r.config,r.status,r.created_at,
-                            (SELECT id FROM job_attempts WHERE run_id=r.id AND state='completed' ORDER BY id DESC LIMIT 1) AS attempt_id
-                            FROM runs r WHERE r.project_id=? AND r.deleted_at IS NULL AND r.status='completed' ORDER BY r.id DESC LIMIT ? OFFSET ?""",(pid,size,(page-1)*size)).fetchall()
-                        adapters=[]
+                        rows=db.execute("""SELECT r.id,r.name,r.base_model,r.config,r.status,r.created_at,a.id AS attempt_id,
+                            config.id AS config_id,config.size AS config_size,weights.id AS weights_id,weights.size AS weights_size
+                            FROM runs r JOIN job_attempts a ON a.id=(SELECT id FROM job_attempts WHERE run_id=r.id AND state='completed' ORDER BY id DESC LIMIT 1)
+                            JOIN job_artifacts config ON config.attempt_id=a.id AND config.name='adapter/adapter_config.json'
+                            JOIN job_artifacts weights ON weights.attempt_id=a.id AND weights.name='adapter/adapter_model.safetensors'
+                            WHERE r.project_id=? AND r.deleted_at IS NULL AND r.status='completed' ORDER BY r.id DESC""",(pid,))
+                        adapters=[];total=0
+                        artifact_root=Path(db_path).parent/'artifacts'
                         for row in rows:
                             item=dict(row)
+                            files=[{'id':item.pop('config_id'),'name':'adapter/adapter_config.json','size':item.pop('config_size')},
+                                   {'id':item.pop('weights_id'),'name':'adapter/adapter_model.safetensors','size':item.pop('weights_size')}]
+                            folder=artifact_root/str(item['attempt_id'])/'adapter'
+                            try: available=not artifact_root.is_symlink() and not folder.is_symlink() and not folder.parent.is_symlink() and all((artifact_root/str(item['attempt_id'])/file['name']).is_file() and not (artifact_root/str(item['attempt_id'])/file['name']).is_symlink() and (artifact_root/str(item['attempt_id'])/file['name']).stat().st_size==file['size'] for file in files)
+                            except OSError: available=False
+                            if not available: continue
+                            total+=1
+                            if not (page-1)*size < total <= page*size: continue
                             try: config=json.loads(item.pop('config'))
                             except (TypeError,ValueError): config={}
                             item['revision']=config.get('model_revision') if isinstance(config,dict) else None
-                            files=db.execute("SELECT id,name,size FROM job_artifacts WHERE attempt_id=? AND name IN ('adapter/adapter_config.json','adapter/adapter_model.safetensors') ORDER BY name",(item['attempt_id'],)).fetchall()
-                            item['files']=[dict(file) for file in files]
-                            artifact_root=Path(db_path).parent/'artifacts';folder=artifact_root/str(item['attempt_id'])/'adapter'
-                            try: item['available']=len(files)==2 and not artifact_root.is_symlink() and not folder.is_symlink() and not folder.parent.is_symlink() and all((artifact_root/str(item['attempt_id'])/file['name']).is_file() and not (artifact_root/str(item['attempt_id'])/file['name']).is_symlink() and (artifact_root/str(item['attempt_id'])/file['name']).stat().st_size==file['size'] for file in files)
-                            except OSError: item['available']=False
-                            item['size']=sum(file['size'] for file in files) if files else None
+                            item['files']=files;item['available']=True
+                            item['size']=sum(file['size'] for file in files)
                             model=db.execute('SELECT status,deleted_at FROM model_catalog WHERE model=? AND revision=?',(item['base_model'],item['revision'])).fetchone() if item['revision'] else None
                             item['base_status']=('removed' if model and model['deleted_at'] else model['status'] if model else 'unregistered')
                             adapters.append(item)
