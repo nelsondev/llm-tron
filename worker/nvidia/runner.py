@@ -32,10 +32,10 @@ WORKER_DIR = Path(__file__).resolve().parent
 class ResidentChat:
     """One reusable chat process; a running task still owns the worker lease."""
     def __init__(self):
-        self.process=None;self.key=None;self.last_used=0
+        self.process=None;self.key=None;self.last_used=0;self.presence_managed=False
 
     def stop(self):
-        process=self.process;self.process=None;self.key=None
+        process=self.process;self.process=None;self.key=None;self.presence_managed=False
         if process and process.poll() is None:
             try: os.killpg(process.pid,signal.SIGTERM)
             except ProcessLookupError: pass
@@ -52,6 +52,7 @@ class ResidentChat:
         if not self.process:
             self.process=subprocess.Popen([sys.executable,str(WORKER_DIR/'inference.py'),'--resident'],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,text=True,start_new_session=True)
             self.key=key
+        self.presence_managed=bool(payload.get('presence_managed'))
         done=out.with_suffix('.done')
         self.process.stdin.write(json.dumps({'input':str(inp),'output':str(out),'log':str(log_path),'done':str(done)})+'\n')
         self.process.stdin.flush();self.last_used=time.monotonic()
@@ -169,10 +170,14 @@ def retry_post(path, value, max_elapsed=120):
         delay = min(delay * 2, 10)
 
 
+_chat_viewers = None
+
 def heartbeat():
+    global _chat_viewers
     from device import gpu_cards
     backend, cards = gpu_cards()
     response=retry_post('/api/v1/worker/heartbeat', {'name': NAME, 'details': {'gpus': cards, 'backend': backend, 'training_supported': bool(cards), 'capabilities':['inference_tasks_v1','chat_messages_v1','chat_stream_v1','resident_chat_v1','evaluation_comparison_v1','merged_export_v1','dynamic_model_v1','advanced_training_v1','auto_training_v1','auto_sequence_v1','attention_backend_v1','adapter_regularization_v1','checkpoint_validator_v1','pause_training_v1'], 'max_seq_length':3072}})
+    _chat_viewers=response.get('chat_viewers')
     cleanup_attempts(response.get('cleanup_attempts', []))
     cleanup_tasks(response.get('cleanup_tasks', []))
     return cards
@@ -552,6 +557,7 @@ def main():
                         shutil.rmtree(previous/'merged',ignore_errors=True);shutil.rmtree(previous/'adapter',ignore_errors=True);(previous/'merged.zip').unlink(missing_ok=True)
                 task_active.unlink()
             cards = heartbeat()
+            if resident.process and resident.presence_managed and _chat_viewers == 0: resident.stop()
             recover()
             if not cards and resident.process: resident.stop()
             if not cards or (not resident.process and cards[0].get('memory_used_mib') is not None and cards[0]['memory_total_mib'] - cards[0]['memory_used_mib'] < 2048):

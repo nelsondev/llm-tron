@@ -5,6 +5,9 @@ ACTIVE = ('queued', 'running', 'cancelling')
 
 
 def install(db):
+    db.execute('''CREATE TABLE IF NOT EXISTS chat_presence (
+        token TEXT PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
     db.execute('''CREATE TABLE IF NOT EXISTS chat_conversations (
         id INTEGER PRIMARY KEY AUTOINCREMENT, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
         title TEXT NOT NULL DEFAULT 'New conversation', system_prompt TEXT NOT NULL DEFAULT '',

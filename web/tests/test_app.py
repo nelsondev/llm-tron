@@ -44,6 +44,21 @@ class ProjectAPITest(unittest.TestCase):
         headers, result = socket.output.getvalue().split(b'\r\n\r\n', 1)
         return int(headers.split(b' ', 2)[1]), json.loads(result)
 
+    @patch.dict(os.environ, {'LLM_TRON_WORKER_TOKEN':'worker'})
+    def test_chat_presence_tracks_open_pages_and_expires(self):
+        _,project=self.request('POST','/api/v1/projects',{'name':'Chat','task_type':'text'})
+        endpoint=f"/api/v1/projects/{project['id']}/chat/presence"
+        heartbeat=lambda: self.request('POST','/api/v1/worker/heartbeat',{'name':'worker'},authorization='Bearer worker')[1]['chat_viewers']
+        self.assertEqual(self.request('POST',endpoint,{'token':'bad','active':True})[0],400)
+        for token in ('a'*32,'b'*32):
+            self.assertEqual(self.request('POST',endpoint,{'token':token,'active':True})[0],200)
+        self.assertEqual(heartbeat(),2)
+        self.request('POST',endpoint,{'token':'a'*32,'active':False})
+        self.assertEqual(heartbeat(),1)
+        with database(Path(self.tmp.name)/'data.sqlite3') as db:
+            db.execute("UPDATE chat_presence SET updated_at=datetime('now','-91 seconds')")
+        self.assertEqual(heartbeat(),0)
+
     @patch.dict(os.environ, {'LLM_TRON_WORKER_TOKEN':'worker', 'LLM_TRON_TRAINING_ENABLED':'1'})
     def test_project_chat_persists_idempotently_and_cleans_up(self):
         _, project=self.request('POST','/api/v1/projects',{'name':'Chat project','task_type':'text'})

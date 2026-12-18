@@ -191,6 +191,19 @@ def handler_for(db_path):
                 return
             with database(db_path) as db:
                 training_enabled = os.environ.get('LLM_TRON_TRAINING_ENABLED') == '1'
+                presence_match=re.fullmatch(r'/api/v1/projects/(\d+)/chat/presence',path)
+                if presence_match and method=='POST':
+                    pid=int(presence_match.group(1));require_project(db,pid)
+                    data=self.read_json();token=data.get('token');active=data.get('active')
+                    if not isinstance(token,str) or not re.fullmatch(r'[a-f0-9]{32}',token) or type(active) is not bool:
+                        raise ValueError('Invalid chat presence')
+                    chat.install(db)
+                    db.execute("DELETE FROM chat_presence WHERE updated_at < datetime('now','-90 seconds')")
+                    if active:
+                        db.execute('INSERT INTO chat_presence(token,project_id) VALUES (?,?) ON CONFLICT(token) DO UPDATE SET updated_at=CURRENT_TIMESTAMP',(token,pid))
+                    else:
+                        db.execute('DELETE FROM chat_presence WHERE token=? AND project_id=?',(token,pid))
+                    db.commit();return self.send_json(200,{'ok':True})
                 if path == '/api/v1/settings/gpu':
                     if method == 'PUT':
                         value = self.read_json().get('max_sequence_length')
@@ -685,6 +698,8 @@ def handler_for(db_path):
                     prompt=data.get('system_prompt',context['system_prompt'] if context else '')
                     if not isinstance(prompt,str) or len(prompt)>50000: raise ValueError('Invalid system prompt')
                     payload={'model':model['model'],'revision':model['revision'],'system_prompt':prompt}
+                    if kind in ('playground','chat_load') and data.get('presence_managed') is True:
+                        payload['presence_managed']=True
                     if run_id:
                         run=db.execute("SELECT * FROM runs WHERE id=? AND project_id=? AND status='completed' AND deleted_at IS NULL",(run_id,pid)).fetchone()
                         if not run or run['base_model']!=model['model']:
@@ -998,7 +1013,8 @@ def handler_for(db_path):
                     pending=[r['attempt_id'] for r in db.execute('SELECT attempt_id FROM run_cleanup_queue WHERE worker_done=0 UNION SELECT attempt_id FROM adapter_cleanup_queue WHERE worker_done=0 ORDER BY attempt_id LIMIT 50')]
                     db.commit()
                     pending_tasks=[r['task_id'] for r in db.execute('SELECT task_id FROM task_cleanup_queue ORDER BY task_id LIMIT 50')]
-                    return self.send_json(200, {'ok': True, 'cleanup_attempts':pending, 'cleanup_tasks':pending_tasks})
+                    viewers=db.execute("SELECT count(*) FROM chat_presence WHERE updated_at >= datetime('now','-90 seconds')").fetchone()[0]
+                    return self.send_json(200, {'ok': True, 'cleanup_attempts':pending, 'cleanup_tasks':pending_tasks, 'chat_viewers':viewers})
                 if path == '/api/v1/queue' and method == 'POST':
                     data = self.read_json()
                     if type(data.get('paused')) is not bool: raise ValueError('Provide a queue pause state')
