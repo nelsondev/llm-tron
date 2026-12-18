@@ -52,6 +52,20 @@ class GatewayTest(unittest.TestCase):
         self.assertEqual(replay.get('/api/v1/projects').status_code,401)
         fresh=self.csrf();self.assertEqual(self.client.post('/api/v1/auth/login',json={'username':'admin','password':'a-strong-passphrase'},headers={'X-CSRFToken':fresh}).status_code,200)
         self.assertEqual(self.client.post('/api/v1/auth/setup',json=data,headers={'X-CSRFToken':self.csrf()}).status_code,409)
+    def test_graph_library_requires_sign_in_and_is_shared(self):
+        self.assertEqual(self.client.get('/api/v1/validator-library').status_code,401)
+        data={'username':'admin','password':'a-strong-passphrase','registration_policy':'admin'}
+        self.assertEqual(self.client.post('/api/v1/auth/setup',json=data,headers={'X-CSRFToken':self.csrf()}).status_code,201)
+        headers={'X-CSRFToken':self.csrf()}
+        self.assertEqual(self.client.post('/api/v1/auth/users',json={'username':'member','password':'another-strong-password'},headers=headers).status_code,201)
+        graph={'graph':1,'steps':[],'edges':[]}
+        created=self.client.post('/api/v1/validator-library',json={'name':'Shared','definition':graph},headers=headers)
+        self.assertEqual(created.status_code,201)
+        member=self.app.test_client();token=member.get('/api/v1/auth/session').get_json()['csrf_token']
+        self.assertEqual(member.post('/api/v1/auth/login',json={'username':'member','password':'another-strong-password'},headers={'X-CSRFToken':token}).status_code,200)
+        self.assertEqual(member.get('/api/v1/validator-library').get_json()['graphs'][0]['name'],'Shared')
+        self.assertEqual(member.get('/api/v1/validator-library/'+str(created.get_json()['id'])).get_json()['definition'],graph)
+
     def test_admin_policy_and_members(self):
         data={'username':'admin','password':'a-strong-passphrase','registration_policy':'admin'}
         self.assertEqual(self.client.post('/api/v1/auth/setup',json=data,headers={'X-CSRFToken':self.csrf()}).status_code,201)

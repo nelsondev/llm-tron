@@ -701,6 +701,120 @@ class ProjectAPITest(unittest.TestCase):
             job=self.request('POST','/api/v1/worker/tasks/claim',{},authorization='Bearer worker')[1]['task']
             self.assertEqual([x['input'] for x in job['payload']['examples']],['valid'])
 
+    def test_project_validator_autosaves_incomplete_graph_and_detects_conflicts(self):
+        _,project=self.request('POST','/api/v1/projects',{'name':'Validator','task_type':'text'})
+        _,other=self.request('POST','/api/v1/projects',{'name':'Other','task_type':'text'})
+        path=f"/api/v1/projects/{project['id']}/validator"
+        self.assertEqual(self.request('GET',path)[1],{'definition':{'graph':1,'steps':[],'edges':[]},'revision':0})
+        draft={'graph':1,'source':{'x':-315,'y':220},'steps':[{'id':'n1','name':'','kind':'expression','x':12,'y':18,'expression':'','requires_json':False}], 'edges':[]}
+        self.assertEqual(self.request('PUT',path,{'revision':0,'definition':draft})[1]['revision'],1)
+        self.assertEqual(self.request('GET',path)[1],{'definition':draft,'revision':1})
+        self.assertEqual(self.request('PUT',path,{'revision':1,'definition':{**draft,'source':{'x':-5001,'y':0}}})[0],400)
+        self.assertEqual(self.request('PUT',path,{'revision':0,'definition':draft})[0],409)
+        self.assertEqual(self.request('GET',f"/api/v1/projects/{other['id']}/validator")[1]['revision'],0)
+        self.assertEqual(self.request('PUT',path,{'revision':1,'definition':{**draft,'edges':[{'from':'missing','to':'n1','when':'always'}]}})[0],400)
+        self.assertEqual(self.request('PUT',path,{'revision':1,'definition':{'graph':1,'steps':[],'edges':[]}})[1]['revision'],2)
+
+    def test_shared_validator_library_round_trip_and_conflicts(self):
+        graph={'graph':1,'source':{'x':40,'y':160},'steps':[{'id':'check','kind':'regex','name':'Check','pattern':'','flags':'i','x':300,'y':160}], 'edges':[]}
+        base='/api/v1/validator-library'
+        self.assertEqual(self.request('POST',base+'/validate',{'definition':graph})[1]['definition'],graph)
+        self.assertEqual(self.request('POST',base+'/validate',{'definition':{**graph,'steps':[{**graph['steps'][0],'pattern':None}]}})[0],400)
+        incomplete={**graph,'steps':[{k:v for k,v in graph['steps'][0].items() if k!='pattern'}]}
+        self.assertEqual(self.request('POST',base,{'name':'Bad','definition':incomplete})[0],400)
+        status,saved=self.request('POST',base,{'name':' Recipe validator ','definition':graph});self.assertEqual(status,201)
+        item=base+'/'+str(saved['id']);listing=self.request('GET',base)[1]['graphs'];self.assertEqual(listing[0]['name'],'Recipe validator');self.assertNotIn('definition',listing[0])
+        self.assertEqual(self.request('GET',item)[1]['definition'],graph)
+        updated={**graph,'steps':[{**graph['steps'][0],'pattern':'flour'}]}
+        self.assertEqual(self.request('PUT',item,{'name':'New name','definition':updated,'revision':1})[1]['revision'],2)
+        self.assertEqual(self.request('PUT',item,{'name':'Stale','definition':graph,'revision':1})[0],409)
+        self.assertEqual(self.request('DELETE',item,{'revision':1})[0],409)
+        self.assertEqual(self.request('GET',item)[1]['definition'],updated)
+        self.assertEqual(self.request('DELETE',item,{'revision':2})[0],200)
+        self.assertEqual(self.request('GET',item)[0],404)
+
+    @patch.dict(os.environ, {'LLM_TRON_TRAINING_ENABLED':'1'})
+    def test_checkpoint_validator_is_frozen_and_requires_worker_capability(self):
+        _,project=self.request('POST','/api/v1/projects',{'name':'Graph check','task_type':'text'});pid=project['id'];base=f'/api/v1/projects/{pid}'
+        with database(Path(self.tmp.name)/'data.sqlite3') as db:
+            db.execute("INSERT INTO versions(id,project_id,name,seed,sha256) VALUES (1,?,'v','1','dataset')",(pid,))
+            for index,split in enumerate(('train','valid'),1):
+                db.execute('INSERT INTO version_examples(version_id,example_id,split,snapshot) VALUES (1,?,?,?)',(index,split,json.dumps({'id':index,'input':'question','output':'answer'})))
+        graph={'graph':1,'steps':[{'id':'check','kind':'regex','name':'Check','pattern':'ok','flags':'i','x':300,'y':0},{'id':'result','kind':'result','name':'Result','x':600,'y':0}], 'edges':[{'from':'source','to':'check','when':'always'},{'from':'check','to':'result','when':'always'}]}
+        self.assertEqual(self.request('PUT',base+'/validator',{'revision':0,'definition':graph})[0],200)
+        payload={'name':'run','base_model':'HuggingFaceTB/SmolLM2-135M-Instruct','version_id':1,'config':{'settings_version':2,'checkpoint_validation':{'samples':2,'every':1}}}
+        status,run=self.request('POST',base+'/runs',payload);self.assertEqual(status,201);config=json.loads(run['config']);self.assertEqual(config['checkpoint_validation']['definition'],graph);self.assertEqual(config['worker_capability'],'checkpoint_validator_v1')
+        changed={**graph,'steps':[{**graph['steps'][0],'pattern':'changed'},graph['steps'][1]]}
+        self.assertEqual(self.request('PUT',base+'/validator',{'revision':1,'definition':changed})[0],200)
+        self.assertEqual(self.request('POST',base+f"/runs/{run['id']}/queue",{})[0],200)
+        with database(Path(self.tmp.name)/'data.sqlite3') as db:
+            self.assertIsNone(jobs.claim_next(db,['advanced_training_v1']));db.commit()
+            claim=jobs.claim_next(db,['checkpoint_validator_v1']);self.assertEqual(claim['checkpoint_validation']['definition'],graph)
+            db.execute("INSERT INTO job_events(attempt_id,kind,message) VALUES (?,'log',?)",(claim['attempt_id'],json.dumps({'event':'validator_checkpoint','step':60,'counts':{'pass':1}})))
+            db.executemany("INSERT INTO job_events(attempt_id,kind,message) VALUES (?,'log',?)",[(claim['attempt_id'],json.dumps({'step':i,'loss':1.0})) for i in range(201)])
+        detail=self.request('GET',base+f"/runs/{run['id']}")[1];self.assertEqual(len(detail['events']),200);self.assertEqual(len(detail['validator_events']),1)
+        self.assertEqual(self.request('POST',base+'/runs',{**payload,'config':{'settings_version':2,'checkpoint_validation':{'samples':0,'every':1}}})[0],400)
+
+    def test_project_validator_preserves_legacy_chains(self):
+        _,project=self.request('POST','/api/v1/projects',{'name':'Validator','task_type':'text'})
+        base=f"/api/v1/projects/{project['id']}"
+        definition={'steps':[{'id':'one','name':'JSON','kind':'parse_json'}]}
+        _,legacy=self.request('POST',base+'/validators',{'name':'Old','definition':definition})
+        self.assertEqual(self.request('GET',base+'/validator')[1],{'definition':definition,'revision':0})
+        empty={'graph':1,'steps':[],'edges':[]}
+        self.assertEqual(self.request('PUT',base+'/validator',{'revision':0,'definition':empty})[0],200)
+        self.assertEqual(self.request('GET',base+'/validator')[1]['definition'],empty)
+        self.assertEqual(self.request('GET',base+f"/validators/{legacy['id']}/versions/1")[1]['definition'],definition)
+
+    def test_versioned_validator_chains_analyses_and_blind_judgments(self):
+        from llmtron import tasks
+        import hashlib
+        _,project=self.request('POST','/api/v1/projects',{'name':'Validators','task_type':'text'});pid=project['id'];base=f'/api/v1/projects/{pid}'
+        _,other=self.request('POST','/api/v1/projects',{'name':'Other','task_type':'text'})
+        output={'base_aggregate':{'examples':1},'examples':[{'example_id':7,'input':'input','reference':'reference','output':'{"title":"a"}','base':{'output':'bad'}}]}
+        with database(Path(self.tmp.name)/'data.sqlite3') as db:
+            tasks.install(db)
+            task_id=tasks.next_task_id(db)
+            db.execute("INSERT INTO worker_tasks(id,project_id,kind,payload,state,result) VALUES (?,?,'evaluation','{}','completed',?)",(task_id,pid,canonical(output)))
+        chain={'steps':[{'id':'parse','name':'JSON','kind':'parse_json'},{'id':'title','name':'Title','kind':'required','path':'title'}]}
+        status,saved=self.request('POST',base+'/validators',{'name':'Recipes','definition':chain})
+        self.assertEqual((status,saved['version']),(201,1));cid=saved['id']
+        status,first=self.request('GET',base+f'/validators/{cid}/versions/1')
+        self.assertEqual(first['definition'],chain)
+        modified={'steps':[{'id':'js','name':'Custom','kind':'expression','expression':'true','requires_json':False}]}
+        self.assertEqual(self.request('POST',base+f'/validators/{cid}',{'name':'Recipes','definition':modified,'expected_version':0})[0],400)
+        self.assertEqual(self.request('POST',base+f'/validators/{cid}',{'name':'Recipes','definition':modified,'expected_version':1})[1]['version'],2)
+        self.assertEqual(self.request('GET',base+f'/validators/{cid}/versions/1')[1]['definition'],chain)
+        self.assertEqual(self.request('GET',f"/api/v1/projects/{other['id']}/validators/{cid}/versions/1")[0],404)
+        details=self.request('GET',base+f'/tasks/{task_id}')[1];result_hash=details['result_hash']
+        self.assertEqual(result_hash,hashlib.sha256(canonical(output).encode()).hexdigest())
+        results=[{'example_id':7,'adapter':[{'id':'parse','status':'pass','message':'Valid JSON'},{'id':'title','status':'pass','message':'Present'}],'base':[{'id':'parse','status':'fail','message':'Invalid JSON'},{'id':'title','status':'skipped','message':'Requires JSON'}]}]
+        analyses=base+f'/tasks/{task_id}/validator-analyses'
+        payload={'name':'First analysis','definition':chain,'results':results,'result_hash':result_hash}
+        self.assertEqual(self.request('POST',analyses,{**payload,'result_hash':'stale'})[0],400)
+        self.assertEqual(self.request('POST',analyses,{**payload,'results':[]})[0],400)
+        status,snapshot=self.request('POST',analyses,payload);self.assertEqual(status,201)
+        self.assertEqual(self.request('GET',analyses+f"/{snapshot['id']}")[1]['results'],results)
+        self.assertEqual(self.request('GET',analyses+f"/{snapshot['id']}")[1]['definition'],chain)
+        self.assertEqual(self.request('GET',analyses+f"/{snapshot['id']}")[1]['engine_version'],'llmtron-validator-v1/quickjs-0.31.0')
+        self.assertEqual(self.request('DELETE',base+f'/validators/{cid}')[0],200)
+        self.assertEqual(self.request('GET',analyses+f"/{snapshot['id']}")[1]['definition'],chain)
+        self.assertEqual(self.request('DELETE',analyses+f"/{snapshot['id']}")[0],200)
+        self.assertEqual(self.request('GET',analyses+f"/{snapshot['id']}")[0],404)
+        self.assertEqual(self.request('POST',analyses,payload)[0],201)
+        judgments=base+f'/tasks/{task_id}/judgments'
+        self.assertEqual(self.request('PUT',judgments+'/7',{'choice':'adapter','result_hash':'stale'})[0],400)
+        self.assertEqual(self.request('PUT',judgments+'/8',{'choice':'adapter','result_hash':result_hash})[0],400)
+        self.assertEqual(self.request('PUT',judgments+'/7',{'choice':'adapter','result_hash':result_hash})[0],200)
+        self.assertEqual(self.request('GET',judgments)[1]['judgments'][0]['choice'],'adapter')
+        self.assertEqual(self.request('PUT',judgments+'/7',{'choice':'both_good','result_hash':result_hash})[0],200)
+        self.assertEqual(self.request('GET',judgments)[1]['judgments'][0]['choice'],'both_good')
+        self.assertEqual(self.request('DELETE',base+f'/tasks/{task_id}')[0],200)
+        with database(Path(self.tmp.name)/'data.sqlite3') as db:
+            self.assertEqual(db.execute('SELECT count(*) FROM validator_analyses').fetchone()[0],0)
+            self.assertEqual(db.execute('SELECT count(*) FROM evaluation_judgments').fetchone()[0],0)
+            self.assertEqual(db.execute('SELECT count(*) FROM validator_chain_versions').fetchone()[0],0)
+
     def test_evaluation_cancellation_and_removal_are_safe(self):
         with patch.dict(os.environ, {'LLM_TRON_WORKER_TOKEN':'worker', 'LLM_TRON_TRAINING_ENABLED':'1'}):
             _,project=self.request('POST','/api/v1/projects',{'name':'Tasks','task_type':'text'});pid=project['id']

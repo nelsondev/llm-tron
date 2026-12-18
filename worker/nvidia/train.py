@@ -228,6 +228,7 @@ def train_advanced(torch, model, tokenizer, encoded, settings, device, output, j
     if pad_id is None:
         raise ValueError('The tokenizer needs a pad or EOS token for batching')
     best_loss = float('inf'); best_step = None; latest_loss = None; latest_step = None
+    checkpoint_count=0
     patience_best = float('inf'); stale_validations = 0; stopped_early = False
     patience = settings.get('early_stopping_patience', 0)
     min_delta = settings.get('early_stopping_min_delta', 0.0)
@@ -301,6 +302,16 @@ def train_advanced(torch, model, tokenizer, encoded, settings, device, output, j
             state={'best_step':best_step,'latest_step':latest_step,'best_validation_loss':best_loss,
                    'latest_validation_loss':latest_loss,'policy':settings['checkpoint_policy']}
             tmp=output/'checkpoint-state.json.tmp'; tmp.write_text(json.dumps(state)); os.replace(tmp,output/'checkpoint-state.json')
+            checkpoint_count+=1
+            graph_config=job.get('checkpoint_validation')
+            if graph_config and (checkpoint_count % graph_config['every']==0 or step==steps or (patience and stale_validations >= patience and step < steps)):
+                try:
+                    from checkpoint_validation import run_checkpoint
+                    graph_event=run_checkpoint(torch,model,tokenizer,job,device,step)
+                except Exception as exc:
+                    model.train()
+                    graph_event={'event':'validator_checkpoint','step':step,'error':f'Checkpoint graph check unavailable ({type(exc).__name__})'}
+                if graph_event:print(json.dumps(graph_event,ensure_ascii=False),flush=True)
             print(json.dumps({'event':'checkpoint','step':step,'validation_loss':latest_loss,'best_step':best_step,'best_validation_loss':best_loss}),flush=True)
             if patience and stale_validations >= patience and step < steps:
                 stopped_early=True

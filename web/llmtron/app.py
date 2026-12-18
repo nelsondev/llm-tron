@@ -15,7 +15,7 @@ from urllib.error import URLError
 
 from .training_options import advanced_options
 from .store import database, require_project, project_data, project_icon, example_data, import_examples, create_version, canonical, next_example_id
-from . import jobs, tasks, optimization, worker_auth, activity_progress, storage_cleanup
+from . import jobs, tasks, optimization, worker_auth, activity_progress, storage_cleanup, validators
 from .model_search import search_models
 from .export_dataset import export_version
 from .validation import validate_label
@@ -126,6 +126,7 @@ def task_with_adapter(db, row, *, include_payload=False):
     value['adapter_name']=payload.get('adapter_name'); value['adapter_run_id']=payload.get('adapter_run_id')
     value['compare_base']=payload.get('compare_base') is True
     value['adapter_available']=None
+    if include_payload and isinstance(value.get('result'),str): value['result_hash']=hashlib.sha256(value['result'].encode('utf-8')).hexdigest()
     if value['adapter_attempt_id'] is not None:
         run=db.execute("""SELECT r.id,r.name,
             (SELECT COUNT(*) FROM job_artifacts f WHERE f.attempt_id=a.id AND f.name IN ('adapter/adapter_config.json','adapter/adapter_model.safetensors')) AS files
@@ -276,6 +277,148 @@ def handler_for(db_path):
                     if match_task and method == 'POST':
                         data=self.read_json(); state=tasks.update(db,int(match_task.group(1)),data.get('lease'),data.get('state'),data.get('result'),data.get('error',''),data.get('progress')); db.commit()
                         return self.send_json(200, {'ok':True,'state':state})
+                    raise LookupError('Not found')
+                library_match=re.fullmatch(r'/api/v1/validator-library(?:/(\d+|validate))?',path)
+                if library_match:
+                    entry=library_match.group(1);tasks.install(db)
+                    if entry=='validate' and method=='POST':
+                        data=self.read_json(max_bytes=256*1024);definition=validators.validate_portable(data.get('definition'))
+                        return self.send_json(200,{'definition':json.loads(definition)})
+                    if entry is None and method=='GET':
+                        rows=db.execute('SELECT id,name,revision,created_at,updated_at FROM validator_library ORDER BY updated_at DESC,id DESC LIMIT 500').fetchall()
+                        return self.send_json(200,{'graphs':[dict(row) for row in rows]})
+                    if entry is None and method=='POST':
+                        data=self.read_json(max_bytes=256*1024);name=data.get('name')
+                        if not isinstance(name,str) or not 1<=len(name.strip())<=100: raise ValueError('Enter a graph name up to 100 characters')
+                        definition=validators.validate_portable(data.get('definition'))
+                        row_id=db.execute('INSERT INTO validator_library(name,definition) VALUES (?,?)',(name.strip(),definition)).lastrowid;db.commit()
+                        return self.send_json(201,{'id':row_id,'revision':1})
+                    if entry and entry!='validate':
+                        entry_id=int(entry)
+                        if method=='GET':
+                            row=db.execute('SELECT * FROM validator_library WHERE id=?',(entry_id,)).fetchone()
+                            if not row: raise LookupError('Saved graph not found')
+                            result=dict(row);result['definition']=json.loads(result['definition']);return self.send_json(200,result)
+                        if method in ('PUT','DELETE'):
+                            data=self.read_json(max_bytes=256*1024);expected=data.get('revision')
+                            if type(expected) is not int or expected<1: raise ValueError('Invalid graph revision')
+                            if method=='PUT':
+                                name=data.get('name')
+                                if not isinstance(name,str) or not 1<=len(name.strip())<=100: raise ValueError('Enter a graph name up to 100 characters')
+                                definition=validators.validate_portable(data.get('definition'))
+                            db.commit();db.execute('BEGIN IMMEDIATE')
+                            row=db.execute('SELECT revision FROM validator_library WHERE id=?',(entry_id,)).fetchone()
+                            if not row: db.rollback();raise LookupError('Saved graph not found')
+                            if row['revision']!=expected:
+                                db.rollback();return self.send_json(409,{'error':'This saved graph changed elsewhere. Refresh the library and try again.'})
+                            if method=='DELETE':
+                                db.execute('DELETE FROM validator_library WHERE id=?',(entry_id,));db.commit();return self.send_json(200,{'ok':True})
+                            revision=expected+1
+                            db.execute('UPDATE validator_library SET name=?,definition=?,revision=?,updated_at=CURRENT_TIMESTAMP WHERE id=?',(name.strip(),definition,revision,entry_id));db.commit()
+                            return self.send_json(200,{'id':entry_id,'revision':revision})
+                    raise LookupError('Not found')
+                project_validator_match=re.fullmatch(r'/api/v1/projects/(\d+)/validator',path)
+                if project_validator_match:
+                    pid=int(project_validator_match.group(1));require_project(db,pid);tasks.install(db)
+                    if method=='GET':
+                        row=db.execute('SELECT definition,revision FROM project_validator WHERE project_id=?',(pid,)).fetchone()
+                        if row: return self.send_json(200,{'definition':json.loads(row['definition']),'revision':row['revision']})
+                        legacy=db.execute('SELECT v.definition FROM validator_chains c JOIN validator_chain_versions v ON v.chain_id=c.id WHERE c.project_id=? ORDER BY c.id DESC,v.version DESC LIMIT 1',(pid,)).fetchone()
+                        return self.send_json(200,{'definition':json.loads(legacy['definition']) if legacy else {'graph':1,'steps':[],'edges':[]},'revision':0})
+                    if method=='PUT':
+                        data=self.read_json();expected=data.get('revision')
+                        if type(expected) is not int or expected<0: raise ValueError('Invalid validator revision')
+                        definition=validators.validate_draft(data.get('definition'))
+                        db.commit();db.execute('BEGIN IMMEDIATE')
+                        row=db.execute('SELECT revision FROM project_validator WHERE project_id=?',(pid,)).fetchone();current=row['revision'] if row else 0
+                        if expected!=current:
+                            db.rollback();return self.send_json(409,{'error':'This validator was changed in another tab. Reload to see the latest version.'})
+                        revision=current+1
+                        db.execute('INSERT INTO project_validator(project_id,definition,revision) VALUES (?,?,?) ON CONFLICT(project_id) DO UPDATE SET definition=excluded.definition,revision=excluded.revision,updated_at=CURRENT_TIMESTAMP',(pid,definition,revision));db.commit()
+                        return self.send_json(200,{'revision':revision})
+                    raise LookupError('Not found')
+                chain_match=re.fullmatch(r'/api/v1/projects/(\d+)/validators(?:/(\d+)(?:/versions/(\d+))?)?',path)
+                analysis_match=re.fullmatch(r'/api/v1/projects/(\d+)/tasks/(\d+)/validator-analyses(?:/(\d+))?',path)
+                judgment_match=re.fullmatch(r'/api/v1/projects/(\d+)/tasks/(\d+)/judgments(?:/(\d+))?',path)
+                if judgment_match:
+                    pid,tid=map(int,judgment_match.group(1,2));eid=judgment_match.group(3);require_project(db,pid);tasks.install(db)
+                    task=db.execute("SELECT result,state FROM worker_tasks WHERE id=? AND project_id=? AND kind='evaluation' AND deleted_at IS NULL",(tid,pid)).fetchone()
+                    if not task: raise LookupError('Evaluation not found')
+                    if task['state']!='completed' or not task['result']: raise ValueError('Wait for the evaluation to complete')
+                    result_hash=hashlib.sha256(task['result'].encode('utf-8')).hexdigest()
+                    if method=='GET' and not eid:
+                        return self.send_json(200,{'judgments':[dict(row) for row in db.execute('SELECT example_id,choice,updated_at FROM evaluation_judgments WHERE task_id=? AND result_hash=? ORDER BY example_id',(tid,result_hash))]})
+                    if method=='PUT' and eid:
+                        data=self.read_json();choice=data.get('choice')
+                        if choice not in ('base','adapter','both_good','both_bad','skip'): raise ValueError('Invalid review choice')
+                        if data.get('result_hash')!=result_hash: raise ValueError('Evaluation results changed; reload before reviewing')
+                        result=json.loads(task['result']);examples=result.get('examples',[]) if isinstance(result,dict) else []
+                        if not isinstance(result,dict) or not isinstance(result.get('base_aggregate'),dict) or not isinstance(examples,list) or not any(isinstance(x,dict) and x.get('example_id')==int(eid) and isinstance(x.get('base'),dict) for x in examples): raise ValueError('This example has no paired outputs')
+                        db.commit();db.execute('BEGIN IMMEDIATE')
+                        current=db.execute('SELECT result,state FROM worker_tasks WHERE id=? AND project_id=? AND deleted_at IS NULL',(tid,pid)).fetchone()
+                        if not current or current['state']!='completed' or current['result']!=task['result']: raise ValueError('Evaluation changed; reload before reviewing')
+                        db.execute('INSERT INTO evaluation_judgments(task_id,example_id,choice,result_hash) VALUES (?,?,?,?) ON CONFLICT(task_id,example_id) DO UPDATE SET choice=excluded.choice,result_hash=excluded.result_hash,updated_at=CURRENT_TIMESTAMP',(tid,int(eid),choice,result_hash));db.commit()
+                        return self.send_json(200,{'example_id':int(eid),'choice':choice})
+                    raise LookupError('Not found')
+                if chain_match or analysis_match:
+                    match=chain_match or analysis_match;pid=int(match.group(1));require_project(db,pid);tasks.install(db)
+                    if chain_match:
+                        cid=chain_match.group(2);version=chain_match.group(3)
+                        if method=='GET' and not cid:
+                            chains=[]
+                            for row in db.execute('SELECT * FROM validator_chains WHERE project_id=? ORDER BY id DESC',(pid,)):
+                                item=dict(row);versions=db.execute('SELECT version,created_at FROM validator_chain_versions WHERE chain_id=? ORDER BY version DESC',(row['id'],)).fetchall();item['versions']=[dict(v) for v in versions];chains.append(item)
+                            return self.send_json(200,{'chains':chains})
+                        if method=='GET' and cid and version:
+                            row=db.execute('SELECT v.* FROM validator_chain_versions v JOIN validator_chains c ON c.id=v.chain_id WHERE c.project_id=? AND c.id=? AND v.version=?',(pid,cid,version)).fetchone()
+                            if not row: raise LookupError('Validator version not found')
+                            item=dict(row);item['definition']=json.loads(item['definition']);return self.send_json(200,item)
+                        if method=='DELETE' and cid and not version:
+                            db.commit();db.execute('BEGIN IMMEDIATE')
+                            if not db.execute('DELETE FROM validator_chains WHERE id=? AND project_id=?',(cid,pid)).rowcount: raise LookupError('Validator chain not found')
+                            db.commit();return self.send_json(200,{'ok':True})
+                        if method=='POST' and not version:
+                            data=self.read_json();name=data.get('name');definition=validators.validate_definition(data.get('definition'))
+                            if not isinstance(name,str) or not 1<=len(name.strip())<=120: raise ValueError('Enter a chain name')
+                            db.commit();db.execute('BEGIN IMMEDIATE')
+                            if cid:
+                                chain=db.execute('SELECT id FROM validator_chains WHERE id=? AND project_id=?',(cid,pid)).fetchone()
+                                if not chain: raise LookupError('Validator chain not found')
+                                latest=db.execute('SELECT MAX(version) FROM validator_chain_versions WHERE chain_id=?',(cid,)).fetchone()[0]
+                                if type(data.get('expected_version')) is not int or data['expected_version']!=latest: raise ValueError('This chain changed; reload before saving a new version')
+                                db.execute('UPDATE validator_chains SET name=? WHERE id=?',(name.strip(),cid));next_version=latest+1
+                            else:
+                                cid=db.execute('INSERT INTO validator_chains(project_id,name) VALUES (?,?)',(pid,name.strip())).lastrowid;next_version=1
+                            db.execute('INSERT INTO validator_chain_versions(chain_id,version,definition) VALUES (?,?,?)',(cid,next_version,canonical(definition)));db.commit()
+                            return self.send_json(201,{'id':int(cid),'version':next_version})
+                    else:
+                        tid=int(analysis_match.group(2));aid=analysis_match.group(3)
+                        task=db.execute("SELECT id,result,state FROM worker_tasks WHERE id=? AND project_id=? AND kind='evaluation' AND deleted_at IS NULL",(tid,pid)).fetchone()
+                        if not task: raise LookupError('Evaluation not found')
+                        if method=='GET' and not aid:
+                            return self.send_json(200,{'analyses':[dict(r) for r in db.execute('SELECT id,name,result_hash,created_at FROM validator_analyses WHERE task_id=? ORDER BY id DESC',(tid,))]})
+                        if method=='GET' and aid:
+                            row=db.execute('SELECT * FROM validator_analyses WHERE id=? AND task_id=?',(aid,tid)).fetchone()
+                            if not row: raise LookupError('Analysis not found')
+                            item=dict(row);item['definition']=json.loads(item['definition']);item['results']=json.loads(item['results']);return self.send_json(200,item)
+                        if method=='DELETE' and aid:
+                            db.commit();db.execute('BEGIN IMMEDIATE')
+                            if not db.execute('DELETE FROM validator_analyses WHERE id=? AND task_id=?',(aid,tid)).rowcount: raise LookupError('Analysis not found')
+                            db.commit();return self.send_json(200,{'ok':True})
+                        if method=='POST' and not aid:
+                            data=self.read_json();name=data.get('name');definition=validators.validate_definition(data.get('definition'))
+                            if not isinstance(name,str) or not 1<=len(name.strip())<=120: raise ValueError('Enter an analysis name')
+                            if task['state']!='completed' or not task['result']: raise ValueError('Wait for the evaluation to complete')
+                            result_hash=hashlib.sha256(task['result'].encode('utf-8')).hexdigest()
+                            if data.get('result_hash')!=result_hash: raise ValueError('Evaluation results changed; reload before saving')
+                            result=json.loads(task['result']);examples=result.get('examples') if isinstance(result,dict) else None
+                            if not isinstance(examples,list): raise ValueError('Evaluation has no saved examples')
+                            encoded=validators.validate_results(data.get('results'),definition,examples,isinstance(result.get('base_aggregate'),dict))
+                            db.commit();db.execute('BEGIN IMMEDIATE')
+                            current=db.execute('SELECT result,state FROM worker_tasks WHERE id=? AND project_id=? AND deleted_at IS NULL',(tid,pid)).fetchone()
+                            if not current or current['state']!='completed' or current['result']!=task['result']: raise ValueError('Evaluation changed; reload before saving')
+                            aid=db.execute('INSERT INTO validator_analyses(task_id,name,definition,results,result_hash,engine_version) VALUES (?,?,?,?,?,?)',(tid,name.strip(),canonical(definition),encoded,result_hash,('llmtron-validator-graph-v1/quickjs-0.31.0' if definition.get('graph')==1 else 'llmtron-validator-v1/quickjs-0.31.0'))).lastrowid;db.commit()
+                            return self.send_json(201,{'id':aid})
                     raise LookupError('Not found')
                 if re.fullmatch(r'/api/v1/models(?:/\d+)?',path) or re.fullmatch(r'/api/v1/projects/\d+/tasks(?:/\d+(?:/(?:cancel|rerun))?)?',path):
                     tasks.install(db); jobs.install(db)
@@ -587,7 +730,7 @@ def handler_for(db_path):
                         if not old: raise LookupError('Run not found')
                         if old['status'] not in ('completed','failed','interrupted','cancelled'):
                             raise ValueError('Only finished runs can be run again')
-                        if old['base_model'] != 'HuggingFaceTB/SmolLM2-135M-Instruct' and json.loads(old['config']).get('worker_capability') not in ('dynamic_model_v1','advanced_training_v1','auto_training_v1','auto_sequence_v1','attention_backend_v1','adapter_regularization_v1'):
+                        if old['base_model'] != 'HuggingFaceTB/SmolLM2-135M-Instruct' and json.loads(old['config']).get('worker_capability') not in ('dynamic_model_v1','advanced_training_v1','auto_training_v1','auto_sequence_v1','attention_backend_v1','adapter_regularization_v1','checkpoint_validator_v1'):
                             raise ValueError('This model requires a dynamically compatible worker')
                         cur = db.execute("INSERT INTO runs(id,project_id,version_id,name,base_model,config,status) VALUES (?,?,?,?,?,?,'draft')", (jobs.next_run_id(db),project_id,old['version_id'],(old['name'][:112] + ' · retry'),old['base_model'],old['config']))
                         jobs.queue_run(db,project_id,cur.lastrowid)
@@ -598,7 +741,7 @@ def handler_for(db_path):
                         if run is None:
                             raise LookupError('Run not found')
                         run_config = json.loads(run['config'])
-                        if run['base_model'] != 'HuggingFaceTB/SmolLM2-135M-Instruct' and run_config.get('worker_capability') not in ('dynamic_model_v1','advanced_training_v1','auto_training_v1','auto_sequence_v1','attention_backend_v1','adapter_regularization_v1'):
+                        if run['base_model'] != 'HuggingFaceTB/SmolLM2-135M-Instruct' and run_config.get('worker_capability') not in ('dynamic_model_v1','advanced_training_v1','auto_training_v1','auto_sequence_v1','attention_backend_v1','adapter_regularization_v1','checkpoint_validator_v1'):
                             raise ValueError('This model requires a dynamically compatible worker')
                         jobs.queue_run(db, project_id, run_id)
                     elif action in ('pause','resume'):
@@ -1025,7 +1168,12 @@ def handler_for(db_path):
                         return self.send_json(200,{'summary':run_card_summary(db,item_id)})
                     events = db.execute('SELECT e.id,e.kind,e.message,e.created_at FROM job_events e JOIN job_attempts a ON a.id=e.attempt_id WHERE a.run_id=? ORDER BY e.id DESC LIMIT 200', (item_id,)).fetchall()
                     artifacts = db.execute('SELECT f.id,f.name,f.size,f.sha256 FROM job_artifacts f JOIN job_attempts a ON a.id=f.attempt_id WHERE a.run_id=? ORDER BY f.id', (item_id,)).fetchall()
-                    return self.send_json(200, {'run': dict(run), 'events': [dict(row) for row in reversed(events)], 'artifacts': [dict(row) for row in artifacts]})
+                    graph_events=[]
+                    try: run_config=json.loads(run['config'])
+                    except (ValueError,TypeError): run_config={}
+                    if isinstance(run_config,dict) and run_config.get('checkpoint_validation'):
+                        graph_events=db.execute("SELECT e.id,e.kind,e.message,e.created_at FROM job_events e JOIN job_attempts a ON a.id=e.attempt_id WHERE a.run_id=? AND e.kind='log' AND instr(e.message,'\"validator_checkpoint\"')>0 ORDER BY e.id DESC LIMIT 200",(item_id,)).fetchall()
+                    return self.send_json(200, {'run': dict(run), 'events': [dict(row) for row in reversed(events)], 'validator_events':[dict(row) for row in reversed(graph_events)], 'artifacts': [dict(row) for row in artifacts]})
                 if resource == 'runs' and item_id and method == 'DELETE':
                     jobs.install(db); tasks.install(db); optimization.install(db)
                     db.commit();db.execute('BEGIN IMMEDIATE')
@@ -1149,6 +1297,19 @@ def handler_for(db_path):
                         search_space=optimization_data.get('space',{}) if isinstance(optimization_data,dict) else {}
                         if advanced and (advanced['l1_regularization'] > 0 or advanced['l2_regularization'] > 0 or (isinstance(search_space,dict) and ('l1_regularization' in search_space or 'l2_regularization' in search_space))):
                             config['worker_capability'] = 'adapter_regularization_v1'
+                        checkpoint_check=data.get('config',{}).get('checkpoint_validation')
+                        if checkpoint_check is not None:
+                            if not isinstance(checkpoint_check,dict) or set(checkpoint_check)!={'samples','every'}: raise ValueError('Invalid checkpoint validator settings')
+                            samples,every=checkpoint_check['samples'],checkpoint_check['every']
+                            if type(samples) is not int or not 1<=samples<=8 or type(every) is not int or not 1<=every<=20: raise ValueError('Choose 1–8 validation examples and a checkpoint interval from 1–20')
+                            if not advanced: raise ValueError('Checkpoint graph checks require advanced training')
+                            tasks.install(db)
+                            stored=db.execute('SELECT definition,revision FROM project_validator WHERE project_id=?',(pid,)).fetchone()
+                            if not stored: raise ValueError('Save a project validator before enabling checkpoint checks')
+                            graph=validators.validate_definition(json.loads(stored['definition']))
+                            if graph.get('graph')!=1 or sum(step['kind']=='result' for step in graph['steps'])!=1: raise ValueError('The project validator needs a connected Validation result node')
+                            config['checkpoint_validation']={'definition':graph,'revision':stored['revision'],'sha256':hashlib.sha256(canonical(graph).encode()).hexdigest(),'samples':samples,'every':every}
+                            config['worker_capability']='checkpoint_validator_v1'
                         if data.get('sweep_grid') is not None:
                             raise ValueError('Parameter sweeps are no longer supported; use Auto train')
                         cur = db.execute('INSERT INTO runs (id,project_id,version_id,name,base_model,config,status) VALUES (?,?,?,?,?,?,?)', (jobs.next_run_id(db), pid, vid, name.strip(), model.strip(), canonical(config), 'draft'))

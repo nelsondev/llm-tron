@@ -40,6 +40,39 @@ class TinyModel(torch.nn.Module):
 
 
 class AdvancedTrainingTest(unittest.TestCase):
+    def test_checkpoint_graph_checks_are_observational_and_run_at_final_step(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output=Path(tmp)/'output';output.mkdir()
+            examples=[([1,2,3],[-100,2,3]) for _ in range(10)]
+            valid=[([1,2,3],[-100,2,3]) for _ in range(2)]
+            settings={'settings_version':2,'budget_mode':'epochs','epochs':3,'steps':6,'batch_size':2,
+                      'gradient_accumulation_steps':4,'lora_rank':2,'lora_alpha':4,'lora_dropout':.05,
+                      'learning_rate':.0001,'weight_decay':.01,'scheduler':'cosine','warmup_ratio':.05,
+                      'eval_interval':2,'checkpoint_policy':'best_latest','seed':42}
+            job={'model':'example/model','revision':'a'*40,'max_seq_length':512,'system_prompt':'','checkpoint_validation':{'every':2}}
+            def observation(*args):return {'event':'validator_checkpoint','step':args[-1],'counts':{'pass':1}}
+            stream=io.StringIO()
+            with patch('device.memory_metrics',return_value={'gpu_peak_bytes':0}),patch('checkpoint_validation.run_checkpoint',side_effect=observation) as run_check,contextlib.redirect_stdout(stream):
+                trainer.train_advanced(torch,TinyModel(),SimpleNamespace(pad_token_id=0,eos_token_id=1),{'train':examples,'valid':valid},settings,'cpu',output,job,[])
+            self.assertEqual([call.args[-1] for call in run_check.call_args_list],[4,6])
+            self.assertEqual(json.loads((output/'manifest.json').read_text())['steps'],6)
+            self.assertEqual(sum('validator_checkpoint' in line for line in stream.getvalue().splitlines()),2)
+
+    def test_checkpoint_graph_runtime_failure_does_not_abort_training(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output=Path(tmp)/'output';output.mkdir()
+            samples=[([1,2,3],[-100,2,3]) for _ in range(4)]
+            settings={'settings_version':2,'budget_mode':'epochs','epochs':1,'steps':2,'batch_size':2,
+                      'gradient_accumulation_steps':1,'lora_rank':2,'lora_alpha':4,'lora_dropout':.05,
+                      'learning_rate':.0001,'weight_decay':.01,'scheduler':'constant','warmup_ratio':0,
+                      'eval_interval':1,'checkpoint_policy':'best_latest','seed':42}
+            job={'model':'example/model','revision':'a'*40,'max_seq_length':512,'system_prompt':'','checkpoint_validation':{'every':1}}
+            stream=io.StringIO()
+            with patch('device.memory_metrics',return_value={'gpu_peak_bytes':0}),patch('checkpoint_validation.run_checkpoint',side_effect=RuntimeError('unavailable')),contextlib.redirect_stdout(stream):
+                trainer.train_advanced(torch,TinyModel(),SimpleNamespace(pad_token_id=0,eos_token_id=1),{'train':samples,'valid':samples[:1]},settings,'cpu',output,job,[])
+            self.assertEqual(json.loads((output/'manifest.json').read_text())['steps'],2)
+            self.assertEqual(sum('validator_checkpoint' in line for line in stream.getvalue().splitlines()),2)
+
     def test_epochs_accumulation_checkpoints_and_best_selection(self):
         with tempfile.TemporaryDirectory() as tmp:
             output=Path(tmp)/'output';output.mkdir()

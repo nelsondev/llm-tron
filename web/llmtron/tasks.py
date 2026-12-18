@@ -9,6 +9,12 @@ def install(db):
     if 'deleted_at' not in {r['name'] for r in db.execute('PRAGMA table_info(model_catalog)')}:
         db.execute('ALTER TABLE model_catalog ADD COLUMN deleted_at TEXT')
     db.execute('''CREATE TABLE IF NOT EXISTS worker_tasks (id INTEGER PRIMARY KEY, project_id INTEGER, kind TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'queued', lease_hash TEXT, result TEXT, error TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
+    db.execute('''CREATE TABLE IF NOT EXISTS validator_chains (id INTEGER PRIMARY KEY, project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE, name TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
+    db.execute('''CREATE TABLE IF NOT EXISTS validator_chain_versions (chain_id INTEGER NOT NULL REFERENCES validator_chains(id) ON DELETE CASCADE, version INTEGER NOT NULL, definition TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(chain_id,version))''')
+    db.execute('''CREATE TABLE IF NOT EXISTS validator_library (id INTEGER PRIMARY KEY, name TEXT NOT NULL, definition TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
+    db.execute('''CREATE TABLE IF NOT EXISTS project_validator (project_id INTEGER PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE, definition TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
+    db.execute('''CREATE TABLE IF NOT EXISTS validator_analyses (id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES worker_tasks(id) ON DELETE CASCADE, name TEXT NOT NULL, definition TEXT NOT NULL, results TEXT NOT NULL, result_hash TEXT NOT NULL, engine_version TEXT NOT NULL, created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP)''')
+    db.execute('''CREATE TABLE IF NOT EXISTS evaluation_judgments (task_id INTEGER NOT NULL REFERENCES worker_tasks(id) ON DELETE CASCADE, example_id INTEGER NOT NULL, choice TEXT NOT NULL, result_hash TEXT NOT NULL, updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(task_id,example_id))''')
     db.execute('CREATE INDEX IF NOT EXISTS worker_tasks_project_kind_order ON worker_tasks(project_id,kind,id DESC)')
     db.execute('CREATE TABLE IF NOT EXISTS task_counter (id INTEGER PRIMARY KEY CHECK(id=1), value INTEGER NOT NULL)')
     if not db.execute('SELECT 1 FROM task_counter WHERE id=1').fetchone():

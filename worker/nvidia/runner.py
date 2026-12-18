@@ -112,7 +112,7 @@ def retry_post(path, value, max_elapsed=120):
 def heartbeat():
     from device import gpu_cards
     backend, cards = gpu_cards()
-    response=retry_post('/api/v1/worker/heartbeat', {'name': NAME, 'details': {'gpus': cards, 'backend': backend, 'training_supported': bool(cards), 'capabilities':['inference_tasks_v1','evaluation_comparison_v1','dynamic_model_v1','advanced_training_v1','auto_training_v1','auto_sequence_v1','attention_backend_v1','adapter_regularization_v1','pause_training_v1'], 'max_seq_length':3072}})
+    response=retry_post('/api/v1/worker/heartbeat', {'name': NAME, 'details': {'gpus': cards, 'backend': backend, 'training_supported': bool(cards), 'capabilities':['inference_tasks_v1','evaluation_comparison_v1','dynamic_model_v1','advanced_training_v1','auto_training_v1','auto_sequence_v1','attention_backend_v1','adapter_regularization_v1','checkpoint_validator_v1','pause_training_v1'], 'max_seq_length':3072}})
     cleanup_attempts(response.get('cleanup_attempts', []))
     cleanup_tasks(response.get('cleanup_tasks', []))
     return cards
@@ -289,7 +289,7 @@ def execute(job):
     job_dir = WORK / 'runs' / str(attempt)
     job_dir.mkdir(parents=True, exist_ok=False)
     job_file = job_dir / 'job.json'
-    job_file.write_text(json.dumps({'model': job['run']['base_model'], 'revision': job.get('model_revision') or '12fd25f77366fa6b3b4b768ec3050bf629380bac', 'dataset': job['dataset'], 'system_prompt': job.get('system_prompt', ''), 'max_seq_length': job.get('max_seq_length', 512), 'evaluation_samples': job.get('evaluation_samples', 8), 'settings': job.get('settings', {})}))
+    job_file.write_text(json.dumps({'model': job['run']['base_model'], 'revision': job.get('model_revision') or '12fd25f77366fa6b3b4b768ec3050bf629380bac', 'dataset': job['dataset'], 'system_prompt': job.get('system_prompt', ''), 'max_seq_length': job.get('max_seq_length', 512), 'evaluation_samples': job.get('evaluation_samples', 8), 'checkpoint_validation':job.get('checkpoint_validation'), 'settings': job.get('settings', {})}))
     job_file.chmod(0o600)
     report(attempt, lease, 'update', state='running')
     process = subprocess.Popen([sys.executable, str(WORKER_DIR / 'train.py'), str(job_file), str(job_dir / 'output')], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, start_new_session=True)
@@ -429,7 +429,7 @@ def main():
                 print('Waiting for at least 2 GiB of free GPU memory', flush=True)
                 time.sleep(30)
                 continue
-            job = post('/api/v1/worker/jobs/claim', {'capabilities':['dynamic_model_v1','advanced_training_v1','auto_training_v1','auto_sequence_v1','attention_backend_v1','adapter_regularization_v1']})['job']
+            job = post('/api/v1/worker/jobs/claim', {'capabilities':['dynamic_model_v1','advanced_training_v1','auto_training_v1','auto_sequence_v1','attention_backend_v1','adapter_regularization_v1','checkpoint_validator_v1']})['job']
             if job:
                 execute(job)
             else:

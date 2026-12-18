@@ -15,3 +15,7 @@ Use these components for recurring workspace patterns so spacing and behavior st
 - `StepProgress` provides the setup progress bar and optional step labels. Project icon names and their Heroicons components are mapped in `../project-icons.js`; keep that list consistent with the server allowlist.
 
 Keep data fetching, validation, navigation, and action handlers in the feature components. These primitives intentionally retain native element semantics and accept normal attributes and events.
+
+- `WorkspacePageHeader` provides a compact, reusable title and named `toolbar` slot in a 77px header; the optional helpText prop shows contextual hover guidance.
+- `UiContextMenu` and `UiContextMenuItem` provide consistent, headed context menus and items; callers own positioning and dismissal.
+- `ValidatorInspector` uses the shared accordion; the graph viewport preserves its center during the sidebar transition and respects reduced-motion preferences.
