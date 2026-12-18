@@ -38,6 +38,7 @@ class Model:
     def to(self,device): return self
     def eval(self): return self
     def generate(self,ids,streamer=None,**kwargs):
+        if kwargs.get('disable_compile') is not True: raise AssertionError('Chat must not auto-compile a thread-local CUDA graph')
         streamer.on_finalized_text('Hello ')
         streamer.on_finalized_text('there',stream_end=True)
         return torch.tensor([[11,21,22]])
@@ -54,6 +55,8 @@ class ChatStreamTest(unittest.TestCase):
                 inference.main(path/'job.json',path/'first.json',resident=True)
                 inference.main(path/'job.json',path/'second.json',resident=True)
                 self.assertEqual(len(calls),1)
+                self.assertFalse(json.loads((path/'first.json').read_text())['timings']['model_reused'])
+                self.assertTrue(json.loads((path/'second.json').read_text())['timings']['model_reused'])
                 job['payload']['revision']='different';(path/'job.json').write_text(json.dumps(job))
                 with self.assertRaises(ValueError): inference.main(path/'job.json',path/'third.json',resident=True)
             finally: inference._resident_model=None

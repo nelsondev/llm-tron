@@ -129,8 +129,14 @@ def stream_post(path, value):
 def post(path, value):
     # Claims, state transitions, and artifacts use HTTP because they are not
     # safe to replay after an ambiguous connection failure.
-    if path == '/api/v1/worker/heartbeat' or re.fullmatch(r'/api/v1/worker/jobs/[0-9]+/(?:status|event)', path):
-        result = stream_post(path, value)
+    is_chat_fragment=(re.fullmatch(r'/api/v1/worker/tasks/[0-9]+/update',path) and value.get('state')=='running' and isinstance(value.get('progress'),dict) and value['progress'].get('event')=='chat_stream')
+    if path == '/api/v1/worker/heartbeat' or re.fullmatch(r'/api/v1/worker/jobs/[0-9]+/(?:status|event)', path) or is_chat_fragment:
+        try: result = stream_post(path, value)
+        except urllib.error.HTTPError as exc:
+            # A pre-streaming gateway rejects this path on the socket; its
+            # existing HTTP endpoint still accepts these idempotent fragments.
+            if not is_chat_fragment or exc.code!=400: raise
+            result=None
         if result is not None:
             return result
     req = urllib.request.Request(BASE + path, data=json.dumps(value).encode(), headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + TOKEN}, method='POST')
@@ -599,7 +605,7 @@ def main():
                         return None
                     try:
                         while process.poll() is None:
-                            time.sleep(.2 if task['kind']=='playground' else 1)
+                            time.sleep(.05 if task['kind']=='playground' else 1)
                             if time.monotonic()-last_task_heartbeat>=5:
                                 heartbeat();last_task_heartbeat=time.monotonic()
                             response=drain_task_log()

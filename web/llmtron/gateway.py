@@ -7,6 +7,7 @@ import os
 import re
 import secrets
 import threading
+import sqlite3
 import hashlib
 import tempfile
 import zipfile
@@ -404,7 +405,8 @@ def create_gateway(data_dir, core_address):
                 message = json.loads(raw)
                 path = message.get('path') if isinstance(message, dict) else None
                 value = message.get('body') if isinstance(message, dict) else None
-                if not isinstance(path, str) or not (path == '/api/v1/worker/heartbeat' or re.fullmatch(r'/api/v1/worker/jobs/[0-9]+/(?:event|status)', path)) or not isinstance(value, dict):
+                chat_fragment=(isinstance(path,str) and re.fullmatch(r'/api/v1/worker/tasks/[0-9]+/update',path) and isinstance(value,dict) and value.get('state')=='running' and isinstance(value.get('progress'),dict) and value['progress'].get('event')=='chat_stream')
+                if not isinstance(path, str) or not (path == '/api/v1/worker/heartbeat' or re.fullmatch(r'/api/v1/worker/jobs/[0-9]+/(?:event|status)', path) or chat_fragment) or not isinstance(value, dict):
                     ws.send(json.dumps({'status': 400, 'body': {'error': 'Invalid stream request'}}))
                     continue
                 # Check every message, including after a credential is revoked.
@@ -451,6 +453,36 @@ def create_gateway(data_dir, core_address):
         except (ConnectionClosed, OSError):
             pass
         finally:
+            browser_slots.release()
+
+    @sock.route('/api/v1/projects/<int:project_id>/tasks/<int:task_id>/stream')
+    def chat_stream(ws,project_id,task_id):
+        origin=request.headers.get('Origin','')
+        if not current_user.is_authenticated or urlsplit(origin).netloc.lower()!=request.host.lower():
+            ws.close(message='Unauthorized');return
+        if not browser_slots.acquire(blocking=False):
+            ws.close(message='Too many connections');return
+        conn=None
+        try:
+            conn=sqlite3.connect(f'file:{root / "llm-tron.sqlite3"}?mode=ro',uri=True,timeout=5,isolation_level=None)
+            deadline=time.monotonic()+60;last=-1;previous=None
+            while time.monotonic()<deadline:
+                with updates:
+                    if last==update_sequence[0]: updates.wait(timeout=5)
+                    last=update_sequence[0]
+                row=conn.execute("""SELECT t.state,c.stream_seq,c.output FROM worker_tasks t
+                    JOIN projects p ON p.id=t.project_id AND p.deleted_at IS NULL
+                    JOIN chat_turns c ON c.task_id=t.id
+                    WHERE t.id=? AND t.project_id=? AND t.kind='playground' AND t.deleted_at IS NULL""",(task_id,project_id)).fetchone()
+                if not row: ws.close(message='Chat request unavailable');return
+                state,sequence,output=row;current=(state,sequence,output)
+                if current!=previous:
+                    ws.send(json.dumps({'type':'chat','state':state,'seq':sequence,'output':output},ensure_ascii=False));previous=current
+                if state in ('completed','failed','cancelled','interrupted'):return
+        except (ConnectionClosed,OSError,sqlite3.Error):
+            return
+        finally:
+            if conn: conn.close()
             browser_slots.release()
 
     @app.get('/api/v1/projects/<int:project_id>/runs/<int:run_id>/adapter.zip')

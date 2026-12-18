@@ -14,6 +14,33 @@ function rememberConversation(id){try{const key=`llmtron.chat.last.${projectId.v
 watch([runsLoaded,()=>props.models,()=>props.initialConversation],([loaded,,requested])=>{if(!loaded || props.initialRun || props.initialModel)return;if(requested && /^\d+$/.test(String(requested)) && lastRoutedConversation!==String(requested)){lastRoutedConversation=String(requested);restoreAttempted=true;if(String(conversationId.value)!==String(requested))selectConversation(Number(requested));return}if(restoreAttempted)return;restoreAttempted=true;try{const id=localStorage.getItem(`llmtron.chat.last.${projectId.value}`);if(id && /^\d+$/.test(id))selectConversation(Number(id))}catch{}},{immediate:true})
 watch(()=>props.defaultSystemPrompt,value=>{if(!systemEdited.value)system.value=value || ''},{immediate:true})
 let timer, generation=0, pollInFlight=null, refreshPending=false
+let taskSocket=null,taskSocketLive=false,taskReconnect=null,observedSequence=0
+function closeTaskStream(){clearTimeout(taskReconnect);taskReconnect=null;taskSocketLive=false;observedSequence=0;if(taskSocket){taskSocket.onclose=null;taskSocket.close();taskSocket=null}}
+function applyPartial(taskId,text,sequence,model,adapter){
+ if(!Number.isInteger(sequence) || sequence<observedSequence || typeof text!=='string')return
+ observedSequence=sequence
+ if(!text)return
+ const existing=messages.value.find(m=>m.taskId===taskId && m.role==='assistant')
+ if(existing){existing.content=text;existing.partial=true;return}
+ const selected=selectedModel.value
+ messages.value.push({role:'assistant',content:text,model:model || selected?.model,revision:selected?.revision,adapter,taskId,turnId:messages.value.find(m=>m.role==='user' && m.taskId===taskId)?.turnId,regenerated:!!messages.value.find(m=>m.role==='user' && m.taskId===taskId)?.regenerated,partial:true})
+}
+function openTaskStream(taskId,current){
+ if(current!==generation || activeTask.value!==taskId || taskSocket)return
+ let socket
+ try{socket=new WebSocket(`${location.protocol==='https:'?'wss':'ws'}://${location.host}/api/v1/projects/${projectId.value}/tasks/${taskId}/stream`)}catch{return}
+ taskSocket=socket
+ socket.onopen=()=>{if(taskSocket===socket)taskSocketLive=true}
+ socket.onmessage=event=>{
+  if(taskSocket!==socket || current!==generation || activeTask.value!==taskId)return
+  let frame;try{frame=JSON.parse(event.data)}catch{return}
+  if(frame.type!=='chat')return
+  applyPartial(taskId,frame.output,frame.seq)
+  if(['completed','failed','cancelled','interrupted'].includes(frame.state)){clearTimeout(timer);void pollTask(taskId,current)}
+ }
+ socket.onclose=()=>{if(taskSocket!==socket)return;taskSocket=null;taskSocketLive=false;if(current===generation && activeTask.value===taskId)taskReconnect=setTimeout(()=>{taskReconnect=null;openTaskStream(taskId,current)},1500)}
+ socket.onerror=()=>socket.close()
+}
 const preloadState=ref('')
 let preloadTimer=null,preloadTask=null,preloadGeneration=0
 async function cancelPreload(id,project){if(!id)return;try{await props.api(`/projects/${project}/tasks/${id}/cancel`,{method:'POST',body:'{}'})}catch{}}
@@ -82,7 +109,7 @@ watch(modelId,()=>{runId.value=''})
 function requestKey(){const bytes=new Uint8Array(16);crypto.getRandomValues(bytes);return Array.from(bytes,x=>x.toString(16).padStart(2,'0')).join('')}
 function turnMessages(turn){const status=turn.current_state || turn.state, user={role:'user',content:turn.input,taskId:turn.task_id,turnId:turn.id,regenerated:!!turn.regenerate_of};const result=[user];if(typeof turn.output==='string' && (turn.output || status==='completed'))result.push({role:'assistant',content:turn.output,model:turn.model,revision:turn.revision,adapter:turn.adapter_name,taskId:turn.task_id,turnId:turn.id,regenerated:!!turn.regenerate_of,partial:status!=='completed'});if(status==='completed' && turn.output==null)result.push({role:'notice',content:'The completed response is unavailable.',taskId:turn.task_id});if(['failed','interrupted','cancelled'].includes(status))result.push({role:'notice',content:turn.current_error || `Response ${status}.`,taskId:turn.task_id});return result}
 async function selectConversation(id){
- const current=++generation;clearTimeout(timer);historyLoading.value=true;state.value='';activeTask.value=null;validatingIndex.value=null;pendingValidation.value=null;isDemo.value=false;error.value='';conversationId.value=id;rememberConversation(id)
+ const current=++generation;closeTaskStream();clearTimeout(timer);historyLoading.value=true;state.value='';activeTask.value=null;validatingIndex.value=null;pendingValidation.value=null;isDemo.value=false;error.value='';conversationId.value=id;rememberConversation(id)
  try{const data=await props.api(`/projects/${projectId.value}/conversations/${id}`);if(current!==generation)return
   system.value=data.conversation.system_prompt || '';systemEdited.value=true;messages.value=data.turns.flatMap(turnMessages);hasOlder.value=data.has_more;olderBefore.value=data.next_before;followConversation.value=true
   const last=data.turns.at(-1);if(last){const model=props.models.find(m=>m.status==='verified' && m.model===last.model && m.revision===last.revision);modelId.value=model?String(model.id):'';await nextTick();runId.value=last.adapter_run_id && runs.value.some(r=>r.id===last.adapter_run_id)?String(last.adapter_run_id):'';if(!model)error.value='The model revision used in this conversation is unavailable. Choose a verified model to continue.';else if(last.adapter_run_id && !runId.value)error.value='The adapter used in this conversation is unavailable. Choose an available adapter or the base model to continue.';if(['queued','running','cancelling'].includes(last.current_state) && last.task_id){activeTask.value=last.task_id;state.value=last.current_state;pollTask(last.task_id,current)}}
@@ -92,22 +119,23 @@ async function selectConversation(id){
 async function loadOlder(){if(!conversationId.value || !olderBefore.value || historyLoading.value)return;const id=conversationId.value,current=generation;historyLoading.value=true;try{const data=await props.api(`/projects/${projectId.value}/conversations/${id}?before=${olderBefore.value}`);if(current!==generation)return;followConversation.value=false;const el=conversation.value,old=el?.scrollHeight || 0;messages.value=[...data.turns.flatMap(turnMessages),...messages.value];hasOlder.value=data.has_more;olderBefore.value=data.next_before;await nextTick();if(el)el.scrollTop=el.scrollHeight-old}catch(e){if(current===generation)error.value=e.message}finally{if(current===generation)historyLoading.value=false}}
 async function pollTask(taskId,current){
  if(!taskId || current!==generation || String(activeTask.value)!==String(taskId))return
+ if(!taskSocket && !taskReconnect)openTaskStream(taskId,current)
  if(pollInFlight?.generation===current && pollInFlight.taskId===taskId){refreshPending=true;return}
  const marker={generation:current,taskId};pollInFlight=marker;refreshPending=false
  try{const item=await props.api(`/projects/${projectId.value}/tasks/${taskId}`);if(current!==generation)return;error.value='';state.value=item.state
-  if(typeof item.partial_output==='string' && item.partial_output && item.state!=='completed'){const existing=messages.value.find(m=>m.taskId===taskId && m.role==='assistant');if(existing){existing.content=item.partial_output;existing.partial=true}else{const selected=selectedModel.value;messages.value.push({role:'assistant',content:item.partial_output,model:item.model || selected?.model,revision:selected?.revision,adapter:item.adapter_name,taskId,turnId:messages.value.find(m=>m.role==='user' && m.taskId===taskId)?.turnId,regenerated:!!messages.value.find(m=>m.role==='user' && m.taskId===taskId)?.regenerated,partial:true})}}
-  if(item.state==='completed'){const result=typeof item.result==='string'?JSON.parse(item.result):item.result;if(!result || typeof result.output!=='string'){state.value='';activeTask.value=null;error.value='The worker returned no response.';return}const saved=messages.value.find(m=>m.taskId===taskId && m.role==='assistant');if(saved){saved.content=result.output;saved.partial=false}else{const selected=selectedModel.value;messages.value.push({role:'assistant',content:result.output,model:item.model || selected?.model,revision:selected?.revision,adapter:item.adapter_name,taskId,turnId:messages.value.find(m=>m.role==='user' && m.taskId===taskId)?.turnId,regenerated:!!messages.value.find(m=>m.role==='user' && m.taskId===taskId)?.regenerated})}state.value='';activeTask.value=null;historyPanel.value?.refresh();if(automaticValidation.value){const index=messages.value.findIndex(m=>m.role==='assistant' && m.taskId===taskId);if(index>=0){if(validatingIndex.value!==null)pendingValidation.value=index;else{automaticCheck.value=true;validatingIndex.value=index}}}}
-  else if(['failed','cancelled','interrupted'].includes(item.state)){messages.value.push({role:'notice',content:item.error || `Response ${item.state}.`,taskId});state.value='';activeTask.value=null;historyPanel.value?.refresh()}
+  if(item.state!=='completed')applyPartial(taskId,item.partial_output,item.stream_seq,item.model,item.adapter_name)
+  if(item.state==='completed'){closeTaskStream();const result=typeof item.result==='string'?JSON.parse(item.result):item.result;if(!result || typeof result.output!=='string'){state.value='';activeTask.value=null;error.value='The worker returned no response.';return}const saved=messages.value.find(m=>m.taskId===taskId && m.role==='assistant');if(saved){saved.content=result.output;saved.partial=false}else{const selected=selectedModel.value;messages.value.push({role:'assistant',content:result.output,model:item.model || selected?.model,revision:selected?.revision,adapter:item.adapter_name,taskId,turnId:messages.value.find(m=>m.role==='user' && m.taskId===taskId)?.turnId,regenerated:!!messages.value.find(m=>m.role==='user' && m.taskId===taskId)?.regenerated})}state.value='';activeTask.value=null;historyPanel.value?.refresh();if(automaticValidation.value){const index=messages.value.findIndex(m=>m.role==='assistant' && m.taskId===taskId);if(index>=0){if(validatingIndex.value!==null)pendingValidation.value=index;else{automaticCheck.value=true;validatingIndex.value=index}}}}
+  else if(['failed','cancelled','interrupted'].includes(item.state)){closeTaskStream();messages.value.push({role:'notice',content:item.error || `Response ${item.state}.`,taskId});state.value='';activeTask.value=null;historyPanel.value?.refresh()}
   else timer=setTimeout(()=>pollTask(taskId,current),2000)
  }catch(e){if(current===generation){if(e.message==='Task not found'){state.value='';activeTask.value=null;error.value='This request is no longer available.'}else{error.value='Connection interrupted. Reconnecting to the existing request…';state.value='reconnecting';timer=setTimeout(()=>pollTask(taskId,current),4000)}}}
  finally{if(pollInFlight===marker){pollInFlight=null;if(refreshPending && current===generation && activeTask.value===taskId && state.value!=='reconnecting'){refreshPending=false;clearTimeout(timer);timer=setTimeout(()=>pollTask(taskId,current),100)}}}
 }
-watch(()=>props.liveSignal,()=>{if(!activeTask.value || state.value==='reconnecting')return;const taskId=activeTask.value,current=generation;clearTimeout(timer);timer=setTimeout(()=>pollTask(taskId,current),100)})
+watch(()=>props.liveSignal,()=>{if(!activeTask.value || state.value==='reconnecting' || taskSocketLive)return;const taskId=activeTask.value,current=generation;clearTimeout(timer);timer=setTimeout(()=>pollTask(taskId,current),100)})
 async function stopResponse(){if(!activeTask.value || state.value==='cancelling')return;try{await props.api(`/projects/${projectId.value}/tasks/${activeTask.value}/cancel`,{method:'POST',body:'{}'});state.value='cancelling'}catch(e){error.value=e.message}}
 function send(){return submitMessage(prompt.value.trim())}
 async function submitMessage(text,regenerateTurnId=null){
  if(isDemo.value)clear();if(!text || !projectId.value || !modelId.value || !supported.value || state.value || historyLoading.value)return
- const current=++generation,key=requestKey();error.value='';state.value='submitting';if(!regenerateTurnId)prompt.value='';followConversation.value=true;messages.value.push({role:'user',content:text,regenerated:!!regenerateTurnId});nextTick(resizeComposer)
+ const current=++generation,key=requestKey();closeTaskStream();error.value='';state.value='submitting';if(!regenerateTurnId)prompt.value='';followConversation.value=true;messages.value.push({role:'user',content:text,regenerated:!!regenerateTurnId});nextTick(resizeComposer)
  try{
   if(!conversationId.value){const created=await props.api(`/projects/${projectId.value}/conversations`,{method:'POST',body:JSON.stringify({system_prompt:system.value})});if(current!==generation)return;conversationId.value=created.id;rememberConversation(created.id);historyPanel.value?.refresh()}
   const cid=conversationId.value;const body={kind:'playground',model_id:Number(modelId.value),run_id:runId.value?Number(runId.value):null,input:text,system_prompt:system.value,conversation_id:cid,request_key:key,...(regenerateTurnId ? {regenerate_turn_id:regenerateTurnId} : {})}
@@ -117,12 +145,12 @@ async function submitMessage(text,regenerateTurnId=null){
 }
 function regenerate(message){if(!message.turnId || state.value)return;const previous=messages.value.find(m=>m.role==='user' && m.turnId===message.turnId);if(previous)submitMessage(previous.content,message.turnId)}
 async function copyResponse(text,index){try{await copyText(text);copied.value=index;setTimeout(()=>{if(copied.value===index)copied.value=null},1800)}catch{error.value='Could not copy this response.'}}
-function clear(){generation++;clearTimeout(timer);validatingIndex.value=null;pendingValidation.value=null;automaticCheck.value=false;conversationId.value=null;rememberConversation(null);activeTask.value=null;hasOlder.value=false;olderBefore.value=null;messages.value=[];error.value='';state.value='';isDemo.value=false;followConversation.value=true;system.value=props.defaultSystemPrompt || '';systemEdited.value=false}
+function clear(){generation++;closeTaskStream();clearTimeout(timer);validatingIndex.value=null;pendingValidation.value=null;automaticCheck.value=false;conversationId.value=null;rememberConversation(null);activeTask.value=null;hasOlder.value=false;olderBefore.value=null;messages.value=[];error.value='';state.value='';isDemo.value=false;followConversation.value=true;system.value=props.defaultSystemPrompt || '';systemEdited.value=false}
 function removedConversation(id){if(String(conversationId.value)===String(id))clear()}
 function newConversation(){clear();if(window.innerWidth<1024)historyOpen.value=false}
 
 function showDemo(){clear();isDemo.value=true;messages.value=[{role:'user',content:'What can I do with a fine-tuned model?'},{role:'assistant',content:'You can teach a model to respond in a preferred format or style, then compare its answers with the original model.'}];if(automaticValidation.value){automaticCheck.value=true;validatingIndex.value=1}}
-onUnmounted(()=>{generation++;prefillAttempt++;preloadGeneration++;clearTimeout(timer);clearTimeout(preloadTimer);if(preloadTask)void cancelPreload(preloadTask,projectId.value)})
+onUnmounted(()=>{generation++;closeTaskStream();prefillAttempt++;preloadGeneration++;clearTimeout(timer);clearTimeout(preloadTimer);if(preloadTask)void cancelPreload(preloadTask,projectId.value)})
 </script>
 <template>
 <section class="home-chat" data-tour="chat">

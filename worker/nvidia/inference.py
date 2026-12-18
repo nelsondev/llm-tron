@@ -1,5 +1,5 @@
 """GPU model verification, playground and validation inference worker."""
-import json, sys
+import json, sys, time
 from pathlib import Path
 
 _resident_model = None
@@ -33,6 +33,7 @@ def main(job_path, result_path, resident=False):
     device=device_name()
     global _resident_model
     key=(p['model'],p['revision'],p.get('adapter_attempt_id'))
+    load_started=time.monotonic();reused=bool(resident and _resident_model and _resident_model[0]==key)
     if resident and _resident_model and _resident_model[0]==key:
         tokenizer,model=_resident_model[1:]
     else:
@@ -46,14 +47,23 @@ def main(job_path, result_path, resident=False):
         adapter=p.get('adapter_path')
         if adapter: model=PeftModel.from_pretrained(model,adapter).eval()
         if resident: _resident_model=(key,tokenizer,model)
+    load_seconds=time.monotonic()-load_started
     def generate(text, history=None):
+        tokenization_started=time.monotonic()
         messages=([{'role':'system','content':p['system_prompt']}] if p.get('system_prompt') else [])+(history if history is not None else [{'role':'user','content':text}])
         ids=tokenizer.apply_chat_template(messages,tokenize=True,add_generation_prompt=True,return_tensors='pt').to(device)
+        tokenization_seconds=time.monotonic()-tokenization_started
         limit=min(getattr(model.config,'max_position_embeddings',4096),4096)
         if ids.shape[-1]+256>limit: raise ValueError(f'Input uses {ids.shape[-1]} tokens; exceeds available context {limit-256}. No truncation performed')
         kwargs={'attention_mask':torch.ones_like(ids),'max_new_tokens':256,'do_sample':False,'pad_token_id':tokenizer.eos_token_id}
+        # Transformers may auto-compile static-cache generation. The compiled
+        # CUDA graph is thread-local, while resident chat uses a new generation
+        # thread per turn; reuse can assert on the next message and delay the
+        # first token while compiling. Keep attention SDPA and the model cached.
+        if kind=='playground': kwargs['disable_compile']=True
+        generation_started=time.monotonic();first_text_seconds=None
         if kind=='playground' and history is not None:
-            import threading, time
+            import threading
             streamer=TextIteratorStreamer(tokenizer,skip_prompt=True,skip_special_tokens=True)
             output={}
             def produce():
@@ -69,8 +79,9 @@ def main(job_path, result_path, resident=False):
                     sequence+=1
                     print('LLM_TRON_CHAT '+json.dumps({'seq':sequence,'text':text[offset:offset+160]},ensure_ascii=True),flush=True)
             for part in streamer:
+                if part and first_text_seconds is None: first_text_seconds=time.monotonic()-generation_started
                 buffer+=part
-                if buffer and (sequence==0 or len(buffer)>=120 or time.monotonic()-last_flush>=.15):
+                if buffer and (sequence==0 or len(buffer)>=80 or time.monotonic()-last_flush>=.05):
                     flush_text(buffer);buffer='';last_flush=time.monotonic()
             if buffer: flush_text(buffer)
             thread.join()
@@ -79,7 +90,10 @@ def main(job_path, result_path, resident=False):
         else:
             with torch.inference_mode(): out=model.generate(ids,**kwargs)
         tail=out[0,ids.shape[-1]:]
-        return {'output':tokenizer.decode(tail,skip_special_tokens=True),'generation_limit_reached':len(tail)>=256 and int(tail[-1])!=tokenizer.eos_token_id,'input_tokens':ids.shape[-1]}
+        result={'output':tokenizer.decode(tail,skip_special_tokens=True),'generation_limit_reached':len(tail)>=256 and int(tail[-1])!=tokenizer.eos_token_id,'input_tokens':ids.shape[-1]}
+        if kind=='playground':
+            result['timings']={'model_reused':reused,'model_load_seconds':round(load_seconds,3),'tokenization_seconds':round(tokenization_seconds,3),'first_text_seconds':round(first_text_seconds,3) if first_text_seconds is not None else None,'generation_seconds':round(time.monotonic()-generation_started,3)}
+        return result
     if kind in ('model_check','playground'): print('LLM_TRON_PROGRESS '+json.dumps({'phase':'generating'}),flush=True)
     if kind=='chat_load': result={'ready':True}
     elif kind=='model_check':

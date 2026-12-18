@@ -54,6 +54,13 @@ class WorkerResilienceTest(unittest.TestCase):
         self.assertEqual(calls[0], calls[1])
         self.assertEqual(len(calls[0][1]['event_key']), 32)
 
+    def test_chat_stream_falls_back_to_http_on_older_gateway(self):
+        payload={'lease':'lease','state':'running','progress':{'event':'chat_stream','seq':1,'text':'hello'}}
+        rejected=urllib.error.HTTPError('http://example.invalid',400,'unsupported',{},None)
+        with patch.object(self.runner,'stream_post',side_effect=rejected),patch.object(self.runner.urllib.request,'urlopen',return_value=io.BytesIO(b'{"state":"running"}')) as http:
+            self.assertEqual(self.runner.post('/api/v1/worker/tasks/1/update',payload),{'state':'running'})
+        self.assertEqual(http.call_count,1)
+
     def test_training_process_survives_a_transient_event_timeout(self):
         root = Path(self.tmp.name)
         (root/'train.py').write_text('import time\nprint("step", flush=True)\ntime.sleep(0.2)\n')
