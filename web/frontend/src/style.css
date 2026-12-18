@@ -1299,8 +1299,8 @@ input[type=checkbox], input[type=radio], input[type=range] { accent-color:var(--
 .worker-activity__details > summary::-webkit-details-marker { display:none; }
 .worker-activity__details > summary:hover { color:#f0eaf2; }
 .worker-activity__details > summary:focus-visible { outline:2px solid #8dcfec; outline-offset:2px; }
-.worker-activity__details > summary svg { width:15px; height:15px; transition:transform 160ms ease; }
-.worker-activity__details[open] > summary svg { transform:rotate(180deg); }
+.worker-activity__details > summary > svg { width:15px; height:15px; transition:transform 160ms ease; }
+.worker-activity__details[open] > summary > svg { transform:rotate(180deg); }
 .worker-activity__count { display:inline-grid; min-width:1.1rem; height:1.1rem; margin-left:.2rem; place-items:center; border-radius:.3rem; background:#302d38; color:#b8dced; font-size:.62rem; }
 .worker-activity__detail-body { max-height:31vh; overflow:auto; padding:.1rem 0 .2rem; scrollbar-width:thin; }
 .worker-activity__section { padding:.65rem 0 0; }.worker-activity__section + .worker-activity__section { margin-top:.5rem; border-top:1px solid #302d37; }
@@ -1313,7 +1313,7 @@ input[type=checkbox], input[type=radio], input[type=range] { accent-color:var(--
 @keyframes worker-indeterminate { from { transform:translateX(-110%); } to { transform:translateX(300%); } }
 .worker-activity__logs { margin-top:.8rem; }.worker-activity__logs summary { color:#a8ddf4; font-size:.68rem; cursor:pointer; }.worker-activity__logs .worker-console__screen { max-height:9rem; margin-top:.5rem; padding:.6rem; border:1px solid #38343f; border-radius:.35rem; background:#111018; }
 .sidebar-terminal { max-height:48vh; overflow-y:auto; scrollbar-width:thin; }
-@media(prefers-reduced-motion:reduce) { .worker-meter__fill--indeterminate { animation:none; width:100%; opacity:.5; }.worker-activity__details > summary svg { transition:none; } }
+@media(prefers-reduced-motion:reduce) { .worker-meter__fill--indeterminate { animation:none; width:100%; opacity:.5; }.worker-activity__details > summary > svg { transition:none; } }
 
 .run-overview__identity { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:1px; overflow:hidden; border:1px solid #393442; border-radius:.7rem; background:#393442; }
 .run-overview__identity > div { min-width:0; padding:.8rem 1rem; background:#1b1922; }
@@ -1459,3 +1459,15 @@ input[type=checkbox], input[type=radio], input[type=range] { accent-color:var(--
 @media(max-width:420px) { .tour-card { padding:.85rem; }.tour-card p { line-height:1.45; }.tour-card__action { margin-top:.6rem; padding:.5rem; }.tour-card__footer { flex-wrap:wrap; } }
 .validator-credential__endpoint { display:block; margin-top:.3rem; color:#aaa3b3; font-size:.68rem; line-height:1.35; overflow-wrap:anywhere; }
 .validator-credential__actions { display:flex; flex-wrap:wrap; gap:.4rem; align-items:center; margin-top:.4rem; }.validator-credential__actions button { padding:.3rem .55rem; font-size:.7rem; }.validator-credential__actions span { color:#aaa3b3; font-size:.68rem; }
+.worker-activity__progress .worker-console__meters { padding:.7rem 0 .2rem; }
+.worker-activity__loading { display:inline-grid; width:1.1rem; height:1.1rem; margin-left:.2rem; place-items:center; vertical-align:middle; border-radius:.3rem; background:#302d38; }
+.worker-activity__loading svg { display:block; width:1.1rem; height:1.1rem; overflow:visible; fill:none; stroke-width:2.5; }
+.worker-activity__loading-track { stroke:#5e5966; }.worker-activity__loading-fill { stroke:#a8edc3; stroke-linecap:butt; }
+.worker-activity__loading-fill--indeterminate { transform-origin:center; animation:worker-spin 1.2s linear infinite; }
+@media(prefers-reduced-motion:reduce) { .worker-activity__loading-fill--indeterminate { animation:none; } }
+.worker-activity__summary--compact { padding:.3rem 0 .25rem; }
+.worker-activity__summary-line { display:flex; align-items:baseline; min-width:0; gap:.4rem; }
+.worker-activity__summary-line strong { flex:none; white-space:nowrap; }
+.worker-activity__summary-line > span:not(.worker-activity__elapsed) { min-width:0; overflow:hidden; color:#aaa2b0; font-size:.66rem; text-overflow:ellipsis; white-space:nowrap; }
+.worker-activity__summary-line .worker-activity__elapsed { flex:none; color:#8f8897; font-size:.62rem; font-variant-numeric:tabular-nums; }
+.worker-console { font-family:ui-monospace, SFMono-Regular, Consolas, 'Liberation Mono', monospace; }
