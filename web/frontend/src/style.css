@@ -854,13 +854,13 @@ input[type=checkbox], input[type=radio], input[type=range] { accent-color:var(--
 .workspace-page-header__title h1 { font-size:.76rem; }
 .workspace-page-header__tabs { padding:0 .85rem; gap:1rem; border-bottom:1px solid #302e38; }
 .workspace-page-header__tabs a { font-size:.65rem; }
-.workspace-page-header__toolbar .validator-flow__toolbar { height:24px; min-height:0; }
-.workspace-page-header__toolbar .validator-flow__tools .icon-control { width:24px; height:24px; min-width:24px; min-height:24px; }
-.workspace-page-header__toolbar .validator-flow__tools .icon-control svg { width:14px; height:14px; }
-.workspace-page-header__toolbar .graph-toolbar-divider { height:14px; }
+.workspace-page-header__toolbar .validator-flow__toolbar { height:38px; min-height:0; }
+.workspace-page-header__toolbar .validator-flow__tools .icon-control { width:36px; height:36px; min-width:36px; min-height:36px; }
+.workspace-page-header__toolbar .validator-flow__tools .icon-control svg { width:18px; height:18px; }
+.workspace-page-header__toolbar .graph-toolbar-divider { height:20px; }
 .workspace-page-header__toolbar .graph-toolbar-status { font-size:.63rem; }
 /* Workspace navigation sits opposite the title; the compact toolbar remains below. */
-.workspace-page-header { grid-template-rows:53px 24px; }
+.workspace-page-header { height:77px; min-height:77px; grid-template-rows:39px 38px; }
 .workspace-page-header__top { justify-content:space-between; gap:1.5rem; border-bottom:1px solid #302e38; }
 .workspace-page-header__title { min-width:0; }
 .workspace-page-header__title h1 { font-size:.85rem; }
@@ -1009,3 +1009,24 @@ input[type=checkbox], input[type=radio], input[type=range] { accent-color:var(--
 .checkpoint-checks { display:grid; gap:.5rem; }.checkpoint-checks__examples { display:grid; gap:.65rem; color:#c2bbc9; }.checkpoint-checks__example { display:grid; gap:.3rem; padding:.7rem; border:1px solid #413e4b; border-radius:.45rem; background:#17161d; font-size:.72rem; }.checkpoint-checks__example strong { color:#e7e1ea; }.checkpoint-checks__example pre { overflow-wrap:anywhere; white-space:pre-wrap; color:#b9d7e5; }
 
 .checkpoint-checks__nodes { display:grid; gap:.45rem; padding-bottom:.5rem; border-bottom:1px solid #3d3a45; }.checkpoint-checks__nodes h5 { color:#ece7ef; font-size:.72rem; font-weight:700; }.checkpoint-checks__nodes div { display:flex; flex-wrap:wrap; justify-content:space-between; gap:.2rem .8rem; color:#aaa4b2; font-size:.68rem; }.checkpoint-checks__nodes strong { color:#dcd5e1; }.checkpoint-checks__nodes p { color:#aaa4b2; font-size:.68rem; }
+
+/* Shared full-width workspace shell and compact page tools. */
+.workspace-main--full { max-width:none; min-width:0; padding:0; }
+.workspace-main--full > .workspace-page-header { position:sticky; top:0; z-index:20; }
+.workspace-page-body { width:100%; max-width:1440px; min-width:0; margin:0 auto; padding:2rem 1.25rem 4rem; }
+.workspace-page-body--canvas { min-width:0; }
+.workspace-page-intro { margin:0 0 1.5rem; color:#aaa3b3; font-size:.8rem; line-height:1.6; }
+.workspace-tools { display:flex; align-items:center; gap:2px; min-width:0; height:38px; overflow-x:auto; }
+.workspace-tool { display:inline-flex; flex:none; align-items:center; justify-content:center; width:36px; height:36px; border:0; border-radius:4px; background:transparent; color:#d4cdda; }
+.workspace-tool:hover { background:#34313d; color:#e9e3ed; }
+.workspace-tool:focus-visible { outline:2px solid #94d8f5; outline-offset:-2px; }
+.workspace-tool svg { width:18px; height:18px; }
+.workspace-tools .view-toggle { flex:none; height:36px; min-height:36px; gap:2px; padding:0; border:0; background:transparent; }
+.workspace-tools .view-toggle button { width:36px; height:36px; min-width:36px; min-height:36px; padding:9px; }
+.workspace-tools .view-toggle button svg { width:18px; height:18px; }
+@media (min-width:768px) { .workspace-page-body { padding:2rem 2.25rem 4rem; } }
+@media (min-width:1024px) { .workspace-page-body { padding:2.5rem 3rem 4rem; } }
+
+.workspace-page-header__toolbar .validator-flow__tools .icon-control { border-radius:4px; color:#d4cdda; }
+.workspace-page-header__toolbar .validator-flow__tools .icon-control:hover { background:#34313d; color:#e9e3ed; }
+.workspace-page-header__toolbar .validator-flow__tools .icon-control:disabled { opacity:.4; }
