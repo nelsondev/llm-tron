@@ -52,7 +52,7 @@ def claim(db, capabilities=None):
     if jobs.queue_paused(db): return None
     capabilities = capabilities or []
     row = next((item for item in db.execute("SELECT * FROM worker_tasks WHERE state='queued' AND deleted_at IS NULL ORDER BY id")
-                if (item['kind']!='model_export' or 'merged_export_v1' in capabilities) and (not json.loads(item['payload']).get('compare_base') or 'evaluation_comparison_v1' in capabilities) and (not json.loads(item['payload']).get('messages') or 'chat_messages_v1' in capabilities)), None)
+                if (item['kind']!='model_export' or 'merged_export_v1' in capabilities) and (item['kind']!='chat_load' or 'resident_chat_v1' in capabilities) and (not json.loads(item['payload']).get('compare_base') or 'evaluation_comparison_v1' in capabilities) and (not json.loads(item['payload']).get('messages') or 'chat_messages_v1' in capabilities)), None)
     if row is None:
         return None
     lease = secrets.token_urlsafe(32)

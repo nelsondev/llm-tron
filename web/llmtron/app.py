@@ -666,9 +666,19 @@ def handler_for(db_path):
                         result={'tasks':[task_with_adapter(db,r) for r in rows]}
                         if paging: result.update(total=total,page=page,page_size=size)
                         return self.send_json(200,result)
-                    data=self.read_json(); db.commit(); db.execute('BEGIN IMMEDIATE')
+                    data=self.read_json(); optimization.install(db); db.commit(); db.execute('BEGIN IMMEDIATE')
                     kind=data.get('kind'); model_id=data.get('model_id'); run_id=data.get('run_id')
-                    if kind not in ('playground','evaluation'): raise ValueError('Invalid task type')
+                    if kind not in ('playground','evaluation','chat_load'): raise ValueError('Invalid task type')
+                    if kind=='chat_load':
+                        worker=db.execute("SELECT details,(julianday('now')-julianday(last_seen))*86400 AS age FROM worker_status WHERE id=1").fetchone()
+                        if not worker or worker['age']>=90 or 'resident_chat_v1' not in json.loads(worker['details']).get('capabilities',[]):
+                            raise ValueError('The connected worker cannot preload chat models')
+                        if jobs.queue_paused(db) or db.execute("SELECT 1 FROM runs WHERE status IN ('queued','preparing','running','cancelling') AND deleted_at IS NULL LIMIT 1").fetchone() or db.execute("SELECT 1 FROM worker_tasks WHERE state IN ('queued','running','cancelling') AND deleted_at IS NULL LIMIT 1").fetchone() or db.execute("SELECT 1 FROM optimization_studies WHERE state='running' AND deleted_at IS NULL LIMIT 1").fetchone():
+                            raise ValueError('The worker is busy; the model will load when you send a message')
+                        storage_cleanup.install(db)
+                        old=[row['id'] for row in db.execute("SELECT id FROM worker_tasks WHERE kind='chat_load' AND state IN ('completed','failed','cancelled','interrupted') AND updated_at < datetime('now','-1 day')")]
+                        db.executemany('INSERT OR IGNORE INTO task_cleanup_queue(task_id) VALUES (?)',[(tid,) for tid in old])
+                        db.executemany('DELETE FROM worker_tasks WHERE id=?',[(tid,) for tid in old])
                     model=db.execute("SELECT * FROM model_catalog WHERE id=? AND status='verified' AND deleted_at IS NULL",(model_id,)).fetchone()
                     if not model: raise ValueError('Choose a verified model')
                     context=db.execute('SELECT system_prompt,split_policy FROM project_context WHERE project_id=?',(pid,)).fetchone()
@@ -710,7 +720,7 @@ def handler_for(db_path):
                             if not isinstance(messages,list) or not 1<=len(messages)<=40 or any(not isinstance(m,dict) or m.get('role') not in ('user','assistant') or not isinstance(m.get('content'),str) or not m['content'].strip() or len(m['content'])>50000 for m in messages) or messages[0]['role']!='user' or messages[-1]['role']!='user' or any(messages[i]['role']==messages[i-1]['role'] for i in range(1,len(messages))) or sum(len(m['content']) for m in messages)>100000:
                                 raise ValueError('Invalid conversation history')
                             payload['messages']=[{'role':m['role'],'content':m['content']} for m in messages]
-                    else:
+                    elif kind=='evaluation':
                         vid=data.get('version_id'); count=data.get('samples',8)
                         if type(count) is not int or not 1<=count<=100: raise ValueError('Sample count must be 1 to 100')
                         if not db.execute('SELECT 1 FROM versions WHERE id=? AND project_id=? AND deleted_at IS NULL',(vid,pid)).fetchone(): raise ValueError('Choose a dataset version')

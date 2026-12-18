@@ -29,6 +29,59 @@ ACTIVE = WORK / 'active-attempt.json'
 NAME = os.environ.get('LLM_TRON_WORKER_NAME', 'gpu-worker')
 WORKER_DIR = Path(__file__).resolve().parent
 
+class ResidentChat:
+    """One reusable chat process; a running task still owns the worker lease."""
+    def __init__(self):
+        self.process=None;self.key=None;self.last_used=0
+
+    def stop(self):
+        process=self.process;self.process=None;self.key=None
+        if process and process.poll() is None:
+            try: os.killpg(process.pid,signal.SIGTERM)
+            except ProcessLookupError: pass
+            try: process.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                try: os.killpg(process.pid,signal.SIGKILL)
+                except ProcessLookupError: pass
+                process.wait()
+        if process and process.stdin: process.stdin.close()
+
+    def start_task(self,task,inp,out,log_path):
+        payload=task['payload'];key=(payload['model'],payload['revision'],payload.get('adapter_attempt_id'))
+        if self.process and (self.process.poll() is not None or self.key!=key): self.stop()
+        if not self.process:
+            self.process=subprocess.Popen([sys.executable,str(WORKER_DIR/'inference.py'),'--resident'],stdin=subprocess.PIPE,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,text=True,start_new_session=True)
+            self.key=key
+        done=out.with_suffix('.done')
+        self.process.stdin.write(json.dumps({'input':str(inp),'output':str(out),'log':str(log_path),'done':str(done)})+'\n')
+        self.process.stdin.flush();self.last_used=time.monotonic()
+        return ResidentChatTask(self,done)
+
+
+class ResidentChatTask:
+    def __init__(self,resident,done):
+        self.resident=resident;self.process=resident.process;self.done=done;self.pid=self.process.pid;self.returncode=None
+
+    def poll(self):
+        if self.returncode is not None: return self.returncode
+        if self.done.exists():
+            try: self.returncode=int(self.done.read_text())
+            except (OSError,ValueError): self.returncode=1
+            self.resident.last_used=time.monotonic()
+            return self.returncode
+        if self.process.poll() is not None: self.returncode=self.process.returncode or 1
+        return self.returncode
+
+    def wait(self,timeout=None):
+        deadline=None if timeout is None else time.monotonic()+timeout
+        while self.poll() is None:
+            if deadline is not None and time.monotonic()>=deadline: raise subprocess.TimeoutExpired('resident chat',timeout)
+            time.sleep(.05)
+        return self.returncode
+
+    def terminate(self): self.resident.stop()
+    def kill(self): self.resident.stop()
+
 
 _stream = None
 _stream_retry_at = 0
@@ -113,7 +166,7 @@ def retry_post(path, value, max_elapsed=120):
 def heartbeat():
     from device import gpu_cards
     backend, cards = gpu_cards()
-    response=retry_post('/api/v1/worker/heartbeat', {'name': NAME, 'details': {'gpus': cards, 'backend': backend, 'training_supported': bool(cards), 'capabilities':['inference_tasks_v1','chat_messages_v1','chat_stream_v1','evaluation_comparison_v1','merged_export_v1','dynamic_model_v1','advanced_training_v1','auto_training_v1','auto_sequence_v1','attention_backend_v1','adapter_regularization_v1','checkpoint_validator_v1','pause_training_v1'], 'max_seq_length':3072}})
+    response=retry_post('/api/v1/worker/heartbeat', {'name': NAME, 'details': {'gpus': cards, 'backend': backend, 'training_supported': bool(cards), 'capabilities':['inference_tasks_v1','chat_messages_v1','chat_stream_v1','resident_chat_v1','evaluation_comparison_v1','merged_export_v1','dynamic_model_v1','advanced_training_v1','auto_training_v1','auto_sequence_v1','attention_backend_v1','adapter_regularization_v1','checkpoint_validator_v1','pause_training_v1'], 'max_seq_length':3072}})
     cleanup_attempts(response.get('cleanup_attempts', []))
     cleanup_tasks(response.get('cleanup_tasks', []))
     return cards
@@ -476,8 +529,10 @@ def main():
     if TOKEN is None:
         from pairing import ensure_credential
         TOKEN = ensure_credential(BASE, WORK, CONTEXT, NAME)
+    resident=ResidentChat()
     while True:
         try:
+            if resident.process and (resident.process.poll() is not None or time.monotonic()-resident.last_used>=300): resident.stop()
             task_active = WORK / 'active-task.json'
             if task_active.exists():
                 old=json.loads(task_active.read_text())
@@ -492,16 +547,19 @@ def main():
                 task_active.unlink()
             cards = heartbeat()
             recover()
-            if not cards or (cards[0].get('memory_used_mib') is not None and cards[0]['memory_total_mib'] - cards[0]['memory_used_mib'] < 2048):
+            if not cards and resident.process: resident.stop()
+            if not cards or (not resident.process and cards[0].get('memory_used_mib') is not None and cards[0]['memory_total_mib'] - cards[0]['memory_used_mib'] < 2048):
                 print('Waiting for at least 2 GiB of free GPU memory', flush=True)
                 time.sleep(30)
                 continue
             job = post('/api/v1/worker/jobs/claim', {'capabilities':['dynamic_model_v1','advanced_training_v1','auto_training_v1','auto_sequence_v1','attention_backend_v1','adapter_regularization_v1','checkpoint_validator_v1']})['job']
             if job:
+                resident.stop()
                 execute(job)
             else:
-                task=post('/api/v1/worker/tasks/claim',{'capabilities':['evaluation_comparison_v1','chat_messages_v1','chat_stream_v1','merged_export_v1']})['task']
+                task=post('/api/v1/worker/tasks/claim',{'capabilities':['evaluation_comparison_v1','chat_messages_v1','chat_stream_v1','resident_chat_v1','merged_export_v1']})['task']
                 if task:
+                    if task['kind'] not in ('playground','chat_load'): resident.stop()
                     task_active.write_text(json.dumps({'id':task['id'],'lease':task['lease'],'kind':task['kind']})); task_active.chmod(0o600)
                     directory=WORK / 'tasks' / str(task['id']);directory.mkdir(parents=True,exist_ok=False)
                     payload=task['payload'];files=payload.pop('adapter_files',None)
@@ -513,11 +571,16 @@ def main():
                         payload['adapter_path']=str(adapter)
                     inp=directory / 'input.json';out=directory / 'result.json';inp.write_text(json.dumps(task));inp.chmod(0o600)
                     log=(directory / 'task.log').open('w')
-                    process=subprocess.Popen([sys.executable,str(WORKER_DIR / ('merge_export.py' if task['kind']=='model_export' else 'inference.py')),str(inp),str(out)],stdout=log,stderr=subprocess.STDOUT,text=True,start_new_session=True)
+                    if task['kind']=='chat_load' or (task['kind']=='playground' and payload.get('messages')):
+                        process=resident.start_task(task,inp,out,directory/'task.log')
+                    else:
+                        resident.stop()
+                        process=subprocess.Popen([sys.executable,str(WORKER_DIR / ('merge_export.py' if task['kind']=='model_export' else 'inference.py')),str(inp),str(out)],stdout=log,stderr=subprocess.STDOUT,text=True,start_new_session=True)
                     progress=None
                     cancelling=False
                     processed_lines=0
                     last_task_heartbeat=time.monotonic()
+                    last_task_update=time.monotonic()
                     def drain_task_log():
                         nonlocal processed_lines,progress
                         lines=(directory / 'task.log').read_text(errors='replace').splitlines(keepends=True)
@@ -536,10 +599,14 @@ def main():
                         return None
                     try:
                         while process.poll() is None:
-                            time.sleep(1)
+                            time.sleep(.2 if task['kind']=='playground' else 1)
                             if time.monotonic()-last_task_heartbeat>=5:
                                 heartbeat();last_task_heartbeat=time.monotonic()
-                            response=drain_task_log() or retry_post(f"/api/v1/worker/tasks/{task['id']}/update",{'lease':task['lease'],'state':'running','progress':progress})
+                            response=drain_task_log()
+                            if response is None and time.monotonic()-last_task_update>=1:
+                                response=retry_post(f"/api/v1/worker/tasks/{task['id']}/update",{'lease':task['lease'],'state':'running','progress':progress})
+                                last_task_update=time.monotonic()
+                            if response is None: continue
                             if response.get('state') not in ('running', 'cancelling'):
                                 raise RuntimeError(f"Task lease is no longer active ({response.get('state')})")
                             if response.get('state')=='cancelling':
@@ -560,7 +627,8 @@ def main():
                             except subprocess.TimeoutExpired: process.kill();process.wait()
                         log.close()
                     result=json.loads(out.read_text()) if process.returncode==0 and not cancelling else None
-                    task_error=output if process.returncode and not cancelling else ''
+                    task_error=(output or 'Inference process exited unexpectedly') if process.returncode and not cancelling else ''
+                    if isinstance(process,ResidentChatTask) and (cancelling or process.returncode): resident.stop()
                     if task['kind']=='model_export' and result is not None:
                         try: result=upload_export(task,directory,result)
                         except ExportCancelled: cancelling=True;result=None
@@ -571,8 +639,9 @@ def main():
                         shutil.rmtree(directory/'merged',ignore_errors=True);shutil.rmtree(directory/'adapter',ignore_errors=True);(directory/'merged.zip').unlink(missing_ok=True)
                     task_active.unlink()
         except Exception as exc:
+            resident.stop()
             print(f'Worker error: {type(exc).__name__}: {exc}', flush=True)
-        time.sleep(5)
+        time.sleep(1 if resident.process else 5)
 
 
 if __name__ == '__main__':

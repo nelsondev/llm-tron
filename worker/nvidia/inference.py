@@ -2,6 +2,7 @@
 import json, sys
 from pathlib import Path
 
+_resident_model = None
 
 def evaluate_examples(payload, model, generate):
     examples=[]
@@ -23,19 +24,28 @@ def evaluate_examples(payload, model, generate):
     return result
 
 
-def main(job_path, result_path):
+def main(job_path, result_path, resident=False):
     import torch
     from device import device_name, peak_memory, model_dtype
     from transformers import AutoTokenizer, AutoModelForCausalLM, AutoConfig, TextIteratorStreamer
     from peft import PeftModel
     job=json.loads(Path(job_path).read_text()); p=job['payload']; kind=job['kind']
     device=device_name()
-    print('LLM_TRON_PROGRESS '+json.dumps({'phase':'loading_model'}),flush=True)
-    tokenizer=AutoTokenizer.from_pretrained(p['model'],revision=p['revision'],trust_remote_code=False)
-    config=AutoConfig.from_pretrained(p['model'],revision=p['revision'],trust_remote_code=False)
-    model=AutoModelForCausalLM.from_pretrained(p['model'],revision=p['revision'],config=config,torch_dtype=model_dtype(config,device),attn_implementation='sdpa',trust_remote_code=False,use_safetensors=True).to(device).eval()
-    adapter=p.get('adapter_path')
-    if adapter: model=PeftModel.from_pretrained(model,adapter).eval()
+    global _resident_model
+    key=(p['model'],p['revision'],p.get('adapter_attempt_id'))
+    if resident and _resident_model and _resident_model[0]==key:
+        tokenizer,model=_resident_model[1:]
+    else:
+        # The runner replaces this process when identity changes, so two GPU
+        # models never coexist while switching adapters.
+        if resident and _resident_model: raise ValueError('Resident model identity changed')
+        print('LLM_TRON_PROGRESS '+json.dumps({'phase':'loading_model'}),flush=True)
+        tokenizer=AutoTokenizer.from_pretrained(p['model'],revision=p['revision'],trust_remote_code=False)
+        config=AutoConfig.from_pretrained(p['model'],revision=p['revision'],trust_remote_code=False)
+        model=AutoModelForCausalLM.from_pretrained(p['model'],revision=p['revision'],config=config,torch_dtype=model_dtype(config,device),attn_implementation='sdpa',trust_remote_code=False,use_safetensors=True).to(device).eval()
+        adapter=p.get('adapter_path')
+        if adapter: model=PeftModel.from_pretrained(model,adapter).eval()
+        if resident: _resident_model=(key,tokenizer,model)
     def generate(text, history=None):
         messages=([{'role':'system','content':p['system_prompt']}] if p.get('system_prompt') else [])+(history if history is not None else [{'role':'user','content':text}])
         ids=tokenizer.apply_chat_template(messages,tokenize=True,add_generation_prompt=True,return_tensors='pt').to(device)
@@ -60,7 +70,7 @@ def main(job_path, result_path):
                     print('LLM_TRON_CHAT '+json.dumps({'seq':sequence,'text':text[offset:offset+160]},ensure_ascii=True),flush=True)
             for part in streamer:
                 buffer+=part
-                if len(buffer)>=120 or time.monotonic()-last_flush>=.25:
+                if buffer and (sequence==0 or len(buffer)>=120 or time.monotonic()-last_flush>=.15):
                     flush_text(buffer);buffer='';last_flush=time.monotonic()
             if buffer: flush_text(buffer)
             thread.join()
@@ -71,7 +81,8 @@ def main(job_path, result_path):
         tail=out[0,ids.shape[-1]:]
         return {'output':tokenizer.decode(tail,skip_special_tokens=True),'generation_limit_reached':len(tail)>=256 and int(tail[-1])!=tokenizer.eos_token_id,'input_tokens':ids.shape[-1]}
     if kind in ('model_check','playground'): print('LLM_TRON_PROGRESS '+json.dumps({'phase':'generating'}),flush=True)
-    if kind=='model_check':
+    if kind=='chat_load': result={'ready':True}
+    elif kind=='model_check':
         p['system_prompt']=''; result={'probe':generate('Reply with a short greeting.'),'gpu_memory_bytes':peak_memory()}
     elif kind=='playground': result=generate(p['input'],p.get('messages'))
     elif kind=='evaluation':
@@ -79,4 +90,24 @@ def main(job_path, result_path):
     else: raise ValueError('Unknown task')
     Path(result_path).write_text(json.dumps(result,ensure_ascii=False))
 
-if __name__=='__main__': main(sys.argv[1],sys.argv[2])
+def serve_resident():
+    import contextlib, os, threading, time, traceback
+    parent=os.getppid()
+    def watch_parent():
+        while os.getppid()==parent: time.sleep(1)
+        os._exit(1)
+    threading.Thread(target=watch_parent,daemon=True).start()
+    for line in sys.stdin:
+        request=json.loads(line);done=Path(request['done'])
+        try:
+            with open(request['log'],'a',encoding='utf-8',buffering=1) as log,contextlib.redirect_stdout(log),contextlib.redirect_stderr(log):
+                try: main(request['input'],request['output'],resident=True);code=0
+                except Exception: traceback.print_exc();code=1
+        except Exception: code=1
+        temp=done.with_suffix('.tmp');temp.write_text(str(code));temp.replace(done)
+        # A failed inference may leave the runtime in an unknown state.
+        if code: return
+
+if __name__=='__main__':
+    if len(sys.argv)==2 and sys.argv[1]=='--resident': serve_resident()
+    else: main(sys.argv[1],sys.argv[2])

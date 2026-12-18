@@ -25,6 +25,22 @@ class WorkerResilienceTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
+    def test_resident_chat_reuses_process_and_replaces_it_for_different_adapter(self):
+        root=Path(self.tmp.name)
+        (root/'inference.py').write_text('import json,sys\nfrom pathlib import Path\nfor line in sys.stdin:\n r=json.loads(line);Path(r["output"]).write_text("{} ");Path(r["done"]).write_text("0")\n')
+        with patch.object(self.runner,'WORKER_DIR',root):
+            resident=self.runner.ResidentChat()
+            try:
+                def run(number,attempt):
+                    task={'payload':{'model':'model','revision':'revision','adapter_attempt_id':attempt}}
+                    process=resident.start_task(task,root/f'{number}.json',root/f'{number}.out',root/f'{number}.log')
+                    self.assertEqual(process.wait(timeout=5),0)
+                    return process.pid
+                first=run(1,7)
+                self.assertEqual(run(2,7),first)
+                self.assertNotEqual(run(3,8),first)
+            finally: resident.stop()
+
     def test_transient_timeout_retries_the_same_event(self):
         calls = []
         def post(path, payload):

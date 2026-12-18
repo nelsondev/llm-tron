@@ -507,7 +507,15 @@ def create_gateway(data_dir, core_address):
 
     @app.route('/api/v1/worker/<path:subpath>', methods=['GET','POST','PUT','DELETE'])
     @csrf.exempt
-    def worker_proxy(subpath): return proxy()
+    def worker_proxy(subpath):
+        response=proxy()
+        # Chat text stays in the authenticated task API; the shared socket only
+        # signals that clients should refresh their own authorized state.
+        if request.method=='POST' and response.status_code==200 and re.fullmatch(r'tasks/\d+/update',subpath):
+            with updates:
+                update_sequence[0] += 1
+                updates.notify_all()
+        return response
 
     @app.route('/api/v1/<path:subpath>', methods=['GET','POST','PUT','DELETE'])
     def api_proxy(subpath):

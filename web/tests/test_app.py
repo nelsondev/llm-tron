@@ -512,6 +512,23 @@ class ProjectAPITest(unittest.TestCase):
         self.assertGreater(created['id'],max([manual['id'],*imported_ids]))
         self.assertEqual(self.request('GET',f"/api/v1/projects/{other['id']}/examples")[1]['examples'][0]['id'],other_example['id'])
 
+    @patch.dict(os.environ, {'LLM_TRON_WORKER_TOKEN':'worker', 'LLM_TRON_TRAINING_ENABLED':'1'})
+    def test_chat_preload_respects_queue_and_worker_capability(self):
+        _,project=self.request('POST','/api/v1/projects',{'name':'Chat','task_type':'text'});base=f"/api/v1/projects/{project['id']}"
+        with database(Path(self.tmp.name)/'data.sqlite3') as db:
+            jobs.install(db);tasks.install(db)
+            model=db.execute("INSERT INTO model_catalog(model,revision,status) VALUES ('example/model',?,'verified')",('a'*40,)).lastrowid
+        data={'kind':'chat_load','model_id':model}
+        self.assertEqual(self.request('POST',base+'/tasks',data)[0],400)
+        self.request('POST','/api/v1/worker/heartbeat',{'name':'worker','details':{'capabilities':['resident_chat_v1']}},authorization='Bearer worker')
+        status,created=self.request('POST',base+'/tasks',data);self.assertEqual(status,201)
+        self.assertEqual(self.request('POST',base+'/tasks',data)[0],400)
+        self.assertIsNone(self.request('POST','/api/v1/worker/tasks/claim',{'capabilities':[]},authorization='Bearer worker')[1]['task'])
+        claimed=self.request('POST','/api/v1/worker/tasks/claim',{'capabilities':['resident_chat_v1']},authorization='Bearer worker')[1]['task']
+        self.assertEqual(claimed['id'],created['id']);self.assertEqual(claimed['kind'],'chat_load')
+        self.assertEqual(self.request('POST',f"/api/v1/worker/tasks/{claimed['id']}/update",{'lease':claimed['lease'],'state':'completed','result':{'ready':True}},authorization='Bearer worker')[0],200)
+        self.assertEqual(self.request('DELETE',base+f"/tasks/{claimed['id']}")[0],200)
+
     def test_model_library_paginates_only_existing_adapters(self):
         _,project=self.request('POST','/api/v1/projects',{'name':'Library','task_type':'text'})
         pid=project['id']; base=f'/api/v1/projects/{pid}'
