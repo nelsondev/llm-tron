@@ -3,6 +3,9 @@ import { createMemoryHistory } from 'vue-router'
 import { createAppRouter } from '../src/router.js'
 const router = createAppRouter(createMemoryHistory())
 assert.equal(router.resolve('/').name, 'dashboard')
+await router.push('/dashboard')
+assert.equal(router.currentRoute.value.name, 'dashboard')
+assert.equal(router.resolve('/projects/12/chat').params.tab, 'chat')
 assert.equal(router.resolve('/projects').name, 'projects')
 assert.equal(router.resolve('/collections/2').name, 'project-group')
 assert.equal(router.resolve('/models').name, 'models')

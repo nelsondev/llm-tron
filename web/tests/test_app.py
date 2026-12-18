@@ -1,4 +1,5 @@
 import io
+import zipfile
 import base64
 import json
 import tempfile
@@ -43,6 +44,70 @@ class ProjectAPITest(unittest.TestCase):
         headers, result = socket.output.getvalue().split(b'\r\n\r\n', 1)
         return int(headers.split(b' ', 2)[1]), json.loads(result)
 
+    @patch.dict(os.environ, {'LLM_TRON_WORKER_TOKEN':'worker', 'LLM_TRON_TRAINING_ENABLED':'1'})
+    def test_project_chat_persists_idempotently_and_cleans_up(self):
+        _, project=self.request('POST','/api/v1/projects',{'name':'Chat project','task_type':'text'})
+        _, other=self.request('POST','/api/v1/projects',{'name':'Other','task_type':'text'})
+        pid=project['id'];base=f'/api/v1/projects/{pid}'
+        status,conversation=self.request('POST',base+'/conversations',{'system_prompt':'Be concise'})
+        self.assertEqual(status,201);cid=conversation['id']
+        self.assertEqual(self.request('GET',f"/api/v1/projects/{other['id']}/conversations/{cid}")[0],404)
+        request={'kind':'playground','model_id':1,'input':'Hello','system_prompt':'Be concise','conversation_id':cid,'request_key':'request_1234567890'}
+        status,task=self.request('POST',base+'/tasks',request);self.assertEqual(status,201)
+        status,duplicate=self.request('POST',base+'/tasks',request);self.assertEqual((status,duplicate['id']),(200,task['id']))
+        self.assertEqual(self.request('POST',base+'/tasks',{**request,'system_prompt':'Different'})[0],400)
+        self.assertEqual(self.request('DELETE',base+f'/conversations/{cid}')[0],400)
+        with database(Path(self.tmp.name)/'data.sqlite3') as db:
+            jobs.install(db);tasks.install(db)
+            self.assertIsNone(tasks.claim(db,[]));db.commit()
+            claimed=tasks.claim(db,['chat_messages_v1']);db.commit();self.assertEqual(claimed['id'],task['id'])
+            self.assertEqual(claimed['payload']['messages'],[{'role':'user','content':'Hello'}])
+            tasks.update(db,task['id'],claimed['lease'],'running',progress={'event':'chat_stream','seq':1,'text':'Hi '});db.commit()
+            tasks.update(db,task['id'],claimed['lease'],'running',progress={'event':'chat_stream','seq':1,'text':'Hi '});db.commit()
+            with self.assertRaises(ValueError): tasks.update(db,task['id'],claimed['lease'],'running',progress={'event':'chat_stream','seq':3,'text':'bad'})
+            db.rollback()
+            self.assertEqual(db.execute('SELECT output FROM chat_turns WHERE task_id=?',(task['id'],)).fetchone()[0],'Hi ')
+            tasks.update(db,task['id'],claimed['lease'],'running',progress={'event':'chat_stream','seq':2,'text':'there'});db.commit()
+            tasks.update(db,task['id'],claimed['lease'],'completed',{'output':'Hi there'});db.commit()
+        status,detail=self.request('GET',base+f'/conversations/{cid}');self.assertEqual(status,200)
+        self.assertEqual((detail['turns'][0]['current_state'],detail['turns'][0]['output']),('completed','Hi there'))
+        self.assertEqual(detail['turns'][0]['revision'],'12fd25f77366fa6b3b4b768ec3050bf629380bac')
+        regen={**request,'request_key':'regenerate_1234567','regenerate_turn_id':detail['turns'][0]['id']}
+        status,second=self.request('POST',base+'/tasks',regen);self.assertEqual(status,201)
+        with database(Path(self.tmp.name)/'data.sqlite3') as db:
+            jobs.install(db);tasks.install(db);claim=tasks.claim(db,['chat_messages_v1']);db.commit()
+            self.assertEqual(claim['payload']['messages'],[{'role':'user','content':'Hello'}])
+            tasks.update(db,second['id'],claim['lease'],'completed',{'output':'Hello again'});db.commit()
+        following={**request,'request_key':'following_12345678','input':'Next'}
+        status,third=self.request('POST',base+'/tasks',following);self.assertEqual(status,201)
+        with database(Path(self.tmp.name)/'data.sqlite3') as db:
+            jobs.install(db);tasks.install(db);claim=tasks.claim(db,['chat_messages_v1']);db.commit()
+            self.assertEqual(claim['payload']['messages'],[{'role':'user','content':'Hello'},{'role':'assistant','content':'Hello again'},{'role':'user','content':'Next'}])
+            tasks.update(db,third['id'],claim['lease'],'completed',{'output':'Done'});db.commit()
+        interrupted={**request,'request_key':'interrupted_123456','input':'Partial'}
+        status,fourth=self.request('POST',base+'/tasks',interrupted);self.assertEqual(status,201)
+        with database(Path(self.tmp.name)/'data.sqlite3') as db:
+            jobs.install(db);tasks.install(db);claim=tasks.claim(db,['chat_messages_v1']);db.commit()
+            tasks.update(db,fourth['id'],claim['lease'],'running',progress={'event':'chat_stream','seq':1,'text':'unfinished'});db.commit()
+            tasks.update(db,fourth['id'],claim['lease'],'cancelled');db.commit()
+        turns=self.request('GET',base+f'/conversations/{cid}')[1]['turns']
+        self.assertEqual((turns[-1]['current_state'],turns[-1]['output']),('cancelled','unfinished'))
+        self.assertEqual(self.request('PUT',base+f'/conversations/{cid}',{'title':'My chat'})[1]['title'],'My chat')
+        self.assertEqual(self.request('DELETE',base+f'/conversations/{cid}')[0],200)
+        self.assertEqual(self.request('GET',base+f'/tasks/{task["id"]}')[0],404)
+        with database(Path(self.tmp.name)/'data.sqlite3') as db:
+            self.assertIsNotNone(db.execute('SELECT 1 FROM task_cleanup_queue WHERE task_id=?',(task['id'],)).fetchone())
+
+    @patch.dict(os.environ, {'LLM_TRON_TRAINING_ENABLED':'1'})
+    def test_permanent_project_deletion_removes_conversations(self):
+        _,project=self.request('POST','/api/v1/projects',{'name':'Chat cleanup','task_type':'text'})
+        base=f"/api/v1/projects/{project['id']}"
+        _,conversation=self.request('POST',base+'/conversations',{'system_prompt':''})
+        self.assertEqual(self.request('DELETE',base+'?permanent=1')[0],200)
+        with database(Path(self.tmp.name)/'data.sqlite3') as db:
+            tasks.install(db)
+            self.assertIsNone(db.execute('SELECT 1 FROM chat_conversations WHERE id=?',(conversation['id'],)).fetchone())
+
     def test_existing_project_migrates_to_default_icon(self):
         import sqlite3
         path=Path(self.tmp.name)/'legacy.sqlite3'
@@ -70,6 +135,59 @@ class ProjectAPITest(unittest.TestCase):
         self.assertEqual(self.request('PUT',path,{'name':'Renamed','task_type':'text','icon':'not-an-icon'})[0],400)
         self.assertEqual(self.request('GET',path)[1]['icon'],'cube')
         self.assertEqual(self.request('POST','/api/v1/projects',{'name':'Default','task_type':'text'})[1]['icon'],'cube')
+
+    def test_run_overview_uses_latest_attempt_and_retained_adapter_provenance(self):
+        from llmtron import optimization
+        _,project=self.request('POST','/api/v1/projects',{'name':'Evidence','task_type':'text'})
+        base=f"/api/v1/projects/{project['id']}"
+        with database(Path(self.tmp.name)/'data.sqlite3') as db:
+            jobs.install(db);optimization.install(db)
+            db.execute("INSERT INTO versions(id,project_id,name,seed,sha256) VALUES (1,?,'Snapshot','1','hash')",(project['id'],))
+            db.execute("INSERT INTO runs(id,project_id,version_id,name,base_model,config,status) VALUES (1,?,1,'Run','model','{}','completed')",(project['id'],))
+            db.executemany("INSERT INTO job_attempts(id,run_id,lease_hash,state) VALUES (?,1,'hash','completed')",[(1,),(2,)])
+            db.execute("INSERT INTO job_events(attempt_id,kind,message) VALUES (1,'log',?)",(canonical({'event':'checkpoint','step':3,'best_step':3,'best_validation_loss':0.01}),))
+            db.execute("INSERT INTO job_events(attempt_id,kind,message) VALUES (2,'log',?)",(canonical({'event':'checkpoint','step':10,'best_step':8,'best_validation_loss':0.4}),))
+            for name in ('adapter/adapter_config.json','adapter/adapter_model.safetensors','manifest.json'):
+                db.execute("INSERT INTO job_artifacts(attempt_id,name,sha256,size) VALUES (2,?,'hash',1)",(name,))
+        manifest=Path(self.tmp.name)/'artifacts'/'2'/'manifest.json';manifest.parent.mkdir(parents=True);manifest.write_text(json.dumps({'selected_checkpoint':10}))
+        status,detail=self.request('GET',base+'/runs/1')
+        self.assertEqual(status,200)
+        self.assertEqual(detail['overview']['dataset_name'],'Snapshot')
+        self.assertEqual((detail['overview']['attempt_id'],detail['overview']['best_step'],detail['overview']['best_validation_loss']),(2,8,0.4))
+        self.assertTrue(detail['overview']['adapter_available'])
+        self.assertEqual(detail['overview']['selected_checkpoint'],10)
+        with database(Path(self.tmp.name)/'data.sqlite3') as db:
+            db.execute("DELETE FROM job_artifacts WHERE attempt_id=2 AND name='adapter/adapter_model.safetensors'")
+        self.assertFalse(self.request('GET',base+'/runs/1')[1]['overview']['adapter_available'])
+
+    def test_comparison_pages_are_bounded_searchable_and_keep_result_provenance(self):
+        _,project=self.request('POST','/api/v1/projects',{'name':'Review','task_type':'text'})
+        _,other=self.request('POST','/api/v1/projects',{'name':'Other','task_type':'text'})
+        base=f"/api/v1/projects/{project['id']}"
+        examples=[{'example_id':i,'input':f'question {i}','output':f'adapter answer {i}','reference':'reference','base':{'output':f'base answer {i}'}} for i in range(1,26)]
+        payload={'model':'example/model','revision':'abc','version_id':1,'system_prompt':'Follow instructions','examples':[{'input':'private input'}]}
+        result={'split':'validation','version_id':1,'aggregate':{'examples':25},'base_aggregate':{'examples':25},'examples':examples}
+        with database(Path(self.tmp.name)/'data.sqlite3') as db:
+            tasks.install(db)
+            db.execute("INSERT INTO versions(id,project_id,name,seed,sha256) VALUES (1,?,'Snapshot','1','hash')",(project['id'],))
+            db.execute("INSERT INTO worker_tasks(id,project_id,kind,payload,state,result) VALUES (1,?,'evaluation',?,'completed',?)",(project['id'],canonical(payload),canonical(result)))
+        status,overview=self.request('GET',base+'/tasks/1?view=overview')
+        self.assertEqual(status,200);self.assertNotIn('examples',json.loads(overview['result']));self.assertNotIn('examples',json.loads(overview['payload']))
+        self.assertEqual(overview['dataset_name'],'Snapshot')
+        status,first=self.request('GET',base+'/tasks/1/examples?page=1&page_size=10')
+        self.assertEqual(status,200);self.assertEqual((first['total'],len(first['examples'])),(25,10));self.assertEqual(first['examples'][0]['example_id'],1)
+        second=self.request('GET',base+'/tasks/1/examples?page=2&page_size=10')[1];self.assertEqual(second['examples'][0]['example_id'],11)
+        self.assertEqual(self.request('GET',base+'/tasks/1/examples?search=question%2025')[1]['examples'][0]['example_id'],25)
+        self.assertEqual(self.request('GET',base+'/tasks/1/examples?page=1&page_size=21')[0],400)
+        self.assertEqual(self.request('GET',f"/api/v1/projects/{other['id']}/tasks/1/examples")[0],404)
+        self.assertEqual(self.request('PUT',base+'/tasks/1/judgments/1',{'choice':'adapter','result_hash':first['result_hash']})[0],200)
+        filtered=self.request('GET',base+'/tasks/1/examples?review=adapter')[1]
+        self.assertEqual((filtered['total'],filtered['counts']['adapter'],filtered['examples'][0]['example_id']),(1,1,1))
+        self.assertEqual(self.request('GET',base+'/tasks/1/examples?review=unreviewed')[1]['total'],24)
+        self.assertEqual(self.request('PUT',base+'/tasks/1/judgments/2',{'choice':'skip','result_hash':first['result_hash']})[0],200)
+        self.assertEqual(self.request('GET',base+'/tasks/1/examples?review=reviewed')[1]['total'],1)
+        self.assertEqual(self.request('GET',base+'/tasks/1/examples?review=skip')[1]['total'],1)
+        self.assertEqual(len(json.loads(self.request('GET',base+'/tasks/1')[1]['result'])['examples']),25)
 
     def test_paginated_lists_and_compact_card_summaries(self):
         from llmtron import optimization
@@ -393,6 +511,66 @@ class ProjectAPITest(unittest.TestCase):
         _,created=self.request('POST',base+'/examples',{'input':'new','output':'yes'})
         self.assertGreater(created['id'],max([manual['id'],*imported_ids]))
         self.assertEqual(self.request('GET',f"/api/v1/projects/{other['id']}/examples")[1]['examples'][0]['id'],other_example['id'])
+
+    @patch.dict(os.environ, {'LLM_TRON_WORKER_TOKEN':'worker', 'LLM_TRON_TRAINING_ENABLED':'1'})
+    def test_merged_export_is_capability_gated_and_transfer_is_verified(self):
+        import hashlib
+        _,project=self.request('POST','/api/v1/projects',{'name':'Export','task_type':'text'});pid=project['id'];base=f'/api/v1/projects/{pid}'
+        with database(Path(self.tmp.name)/'data.sqlite3') as db:
+            jobs.install(db);tasks.install(db)
+            db.execute("INSERT INTO versions(id,project_id,name,seed,sha256) VALUES (1,?,'v','1','hash')",(pid,))
+            db.execute("INSERT INTO runs(id,project_id,version_id,name,base_model,config,status) VALUES (1,?,1,'Adapter','example/model',?,'completed')",(pid,canonical({'model_revision':'a'*40})))
+            db.execute("INSERT INTO job_attempts(id,run_id,lease_hash,state) VALUES (1,1,'hash','completed')")
+            for name in ('adapter_config.json','adapter_model.safetensors'):
+                content=name.encode();path=Path(self.tmp.name)/'artifacts'/'1'/'adapter'/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(content)
+                db.execute('INSERT INTO job_artifacts(attempt_id,name,sha256,size) VALUES (1,?,?,?)',('adapter/'+name,hashlib.sha256(content).hexdigest(),len(content)))
+        library=self.request('GET',base+'/model-library?page=1&page_size=12')[1]
+        self.assertTrue(library['adapters'][0]['available']);self.assertEqual(library['adapters'][0]['revision'],'a'*40)
+        status,queued=self.request('POST',base+'/exports',{'run_id':1});self.assertEqual(status,201);tid=queued['id']
+        self.assertEqual(self.request('POST',base+'/exports',{'run_id':1})[0],400)
+        self.assertIsNone(self.request('POST','/api/v1/worker/tasks/claim',{'capabilities':[]},authorization='Bearer worker')[1]['task'])
+        task=self.request('POST','/api/v1/worker/tasks/claim',{'capabilities':['merged_export_v1']},authorization='Bearer worker')[1]['task'];self.assertEqual(task['id'],tid)
+        path=f'/api/v1/worker/tasks/{tid}/export';buffer=io.BytesIO()
+        with zipfile.ZipFile(buffer,'w',compression=zipfile.ZIP_STORED) as archive:
+            archive.writestr('config.json','{}');archive.writestr('tokenizer.json','{}');archive.writestr('model.safetensors','data');archive.writestr('llm-tron-manifest.json',json.dumps({'format':'huggingface-transformers-safetensors','base_model':'example/model','base_revision':'a'*40,'adapter_run_id':1,'adapter_attempt_id':1}))
+        body=buffer.getvalue();sha=hashlib.sha256(body).hexdigest();lease=task['lease']
+        self.assertEqual(self.request('POST',path+'/begin',{'lease':lease,'size':len(body),'sha256':sha},authorization='Bearer worker')[0],200)
+        chunk={'lease':lease,'offset':0,'content':base64.b64encode(body).decode()}
+        self.assertEqual(self.request('POST',path+'/chunk',chunk,authorization='Bearer worker')[0],200)
+        self.assertEqual(self.request('POST',path+'/chunk',chunk,authorization='Bearer worker')[0],200)
+        self.assertEqual(self.request('POST',path+'/finish',{'lease':lease},authorization='Bearer worker')[0],200)
+        self.assertEqual(self.request('POST',f'/api/v1/worker/tasks/{tid}/update',{'lease':lease,'state':'completed','result':{'sha256':sha}},authorization='Bearer worker')[0],200)
+        self.assertTrue(self.request('GET',base+'/exports')[1]['exports'][0]['complete'])
+        archive=Path(self.tmp.name)/'exports'/f'{tid}.zip';self.assertEqual(archive.read_bytes(),body)
+        self.assertEqual(self.request('DELETE',base+f'/exports/{tid}',{})[0],200);self.assertFalse(archive.exists())
+        self.assertTrue((Path(self.tmp.name)/'artifacts'/'1'/'adapter'/'adapter_model.safetensors').exists())
+        retry=self.request('POST',base+'/exports',{'run_id':1})[1]
+        (Path(self.tmp.name)/'artifacts'/'1'/'adapter'/'adapter_model.safetensors').unlink()
+        self.assertIsNone(self.request('POST','/api/v1/worker/tasks/claim',{'capabilities':['merged_export_v1']},authorization='Bearer worker')[1]['task'])
+        failed=next(item for item in self.request('GET',base+'/exports')[1]['exports'] if item['id']==retry['id'])
+        self.assertEqual(failed['state'],'failed');self.assertIn('integrity',failed['error'])
+        (Path(self.tmp.name)/'artifacts'/'1'/'adapter'/'adapter_model.safetensors').write_bytes(b'adapter_model.safetensors')
+        third=self.request('POST',base+'/exports',{'run_id':1})[1]['id']
+        claimed=self.request('POST','/api/v1/worker/tasks/claim',{'capabilities':['merged_export_v1']},authorization='Bearer worker')[1]['task'];self.assertEqual(claimed['id'],third)
+        transfer=f'/api/v1/worker/tasks/{third}/export';lease=claimed['lease']
+        self.assertEqual(self.request('POST',transfer+'/begin',{'lease':lease,'size':len(body),'sha256':sha},authorization='Bearer worker')[0],200)
+        self.assertEqual(self.request('POST',base+f'/exports/{third}/cancel',{})[1]['state'],'cancelling')
+        self.assertEqual(self.request('POST',transfer+'/chunk',{'lease':lease,'offset':0,'content':base64.b64encode(body).decode()},authorization='Bearer worker')[0],400)
+        self.assertEqual(self.request('POST',f'/api/v1/worker/tasks/{third}/update',{'lease':lease,'state':'cancelled'},authorization='Bearer worker')[1]['state'],'cancelled')
+        self.assertFalse((Path(self.tmp.name)/'exports'/f'{third}.part').exists())
+
+    def test_delete_working_example_preserves_snapshots_and_checks_revision(self):
+        _,project=self.request('POST','/api/v1/projects',{'name':'Examples','task_type':'text'});base=f"/api/v1/projects/{project['id']}"
+        examples=[self.request('POST',base+'/examples',{'input':f'input {i}','output':f'output {i}'})[1] for i in range(3)]
+        _,version=self.request('POST',base+'/versions',{'name':'Snapshot'})
+        item=examples[0];endpoint=base+f"/examples/{item['id']}"
+        self.assertEqual(self.request('DELETE',endpoint,{'expected':{**item,'output':'stale'}})[0],400)
+        self.assertEqual(self.request('DELETE',endpoint,{'expected':item})[0],200)
+        self.assertEqual(len(self.request('GET',base+'/examples')[1]['examples']),2)
+        saved=self.request('GET',base+f"/versions/{version['id']}")[1]['examples']
+        self.assertEqual(len(saved),3);self.assertIn(item['id'],[row['example']['id'] for row in saved])
+        self.assertEqual(self.request('DELETE',endpoint,{'expected':item})[0],404)
+        self.assertGreater(self.request('POST',base+'/examples',{'input':'new','output':'new'})[1]['id'],max(x['id'] for x in examples))
 
     def test_human_review_excludes_only_rejections_and_preserves_snapshots(self):
         _,project=self.request('POST','/api/v1/projects',{'name':'Review','task_type':'text'}); base=f"/api/v1/projects/{project['id']}"

@@ -2,6 +2,9 @@ export function formatWorkerEvent(message) {
   try {
     const e=JSON.parse(message)
     if(!e || typeof e!=='object') return String(message)
+    if(e.event==='phase') return ({loading_tokenizer:'Loading tokenizer',loading_model:'Loading model',training:'Training',validating:'Validating',saving_checkpoint:'Saving checkpoint',saving_adapter:'Saving adapter'}[e.phase] || 'Working')
+    if(e.event==='validator_check_started') return 'Running project validator'
+    if(e.event==='validator_checkpoint') return 'Project validator check finished'
     if(e.event==='gpu_memory_limit') return `CUDA allocator limit · ${Math.round(e.fraction*100)}% of GPU memory`
     if(e.event==='batch_size_reduced') return `microbatch reduced to ${e.batch_size} · retry step ${e.step}`
     if(e.event==='early_stopping') return `early stop · step ${e.step} · best ${e.best_step}`
@@ -23,7 +26,7 @@ export function workerOutput(worker) {
   if(worker?.state!=='online' || !worker.activity) return []
   const activity=worker.activity
   if(activity.type==='training') return Array.isArray(activity.events) ? activity.events.slice(-100).map(formatWorkerEvent) : []
-  try {const progress=JSON.parse(activity.progress || '{}');return progress && typeof progress==='object' && Object.keys(progress).length ? [JSON.stringify(progress)] : []} catch {return []}
+  try {const progress=JSON.parse(activity.progress || '{}');if(progress?.event==='chat_stream')return ['Generating response'];if(progress?.phase==='loading_model')return ['Loading model'];if(progress?.phase==='generating')return ['Generating response'];if(Number.isFinite(progress?.completed) && Number.isFinite(progress?.total))return [`Progress: ${progress.completed} / ${progress.total}`];return []} catch {return []}
 }
 
 export function workerTerminalStats(worker) {

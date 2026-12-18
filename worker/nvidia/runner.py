@@ -1,5 +1,6 @@
 """Authenticated, outbound-only single-job GPU worker runner."""
 import json
+import hashlib
 import io
 import base64
 import os
@@ -80,7 +81,7 @@ def post(path, value):
         if result is not None:
             return result
     req = urllib.request.Request(BASE + path, data=json.dumps(value).encode(), headers={'Content-Type': 'application/json', 'Authorization': 'Bearer ' + TOKEN}, method='POST')
-    with urllib.request.urlopen(req, context=CONTEXT, timeout=10) as response:
+    with urllib.request.urlopen(req, context=CONTEXT, timeout=900 if path.endswith('/export/finish') else 10) as response:
         return json.load(response)
 
 
@@ -112,7 +113,7 @@ def retry_post(path, value, max_elapsed=120):
 def heartbeat():
     from device import gpu_cards
     backend, cards = gpu_cards()
-    response=retry_post('/api/v1/worker/heartbeat', {'name': NAME, 'details': {'gpus': cards, 'backend': backend, 'training_supported': bool(cards), 'capabilities':['inference_tasks_v1','evaluation_comparison_v1','dynamic_model_v1','advanced_training_v1','auto_training_v1','auto_sequence_v1','attention_backend_v1','adapter_regularization_v1','checkpoint_validator_v1','pause_training_v1'], 'max_seq_length':3072}})
+    response=retry_post('/api/v1/worker/heartbeat', {'name': NAME, 'details': {'gpus': cards, 'backend': backend, 'training_supported': bool(cards), 'capabilities':['inference_tasks_v1','chat_messages_v1','chat_stream_v1','evaluation_comparison_v1','merged_export_v1','dynamic_model_v1','advanced_training_v1','auto_training_v1','auto_sequence_v1','attention_backend_v1','adapter_regularization_v1','checkpoint_validator_v1','pause_training_v1'], 'max_seq_length':3072}})
     cleanup_attempts(response.get('cleanup_attempts', []))
     cleanup_tasks(response.get('cleanup_tasks', []))
     return cards
@@ -242,6 +243,65 @@ def upload_artifacts(attempt, lease, directory, require_adapter=False, uploaded=
             report(attempt, lease, 'prune', keep=sorted(keep))
             if uploaded is not None:
                 uploaded.add(marker)
+
+
+class ExportCancelled(Exception):
+    pass
+
+
+def export_update(task,phase,completed=None,total=None):
+    progress={'phase':phase}
+    if completed is not None and total is not None: progress.update(completed=completed,total=total)
+    response=retry_post(f"/api/v1/worker/tasks/{task['id']}/update",{'lease':task['lease'],'state':'running','progress':progress})
+    if response.get('state')=='cancelling': raise ExportCancelled()
+    if response.get('state')!='running': raise RuntimeError('Export lease is no longer active')
+
+
+def wait_export_call(task,phase,fn):
+    """Keep the worker lease and heartbeat alive during hashing or verification."""
+    done=threading.Event();cancel=threading.Event();result={}
+    def work():
+        try: result['value']=fn(cancel)
+        except BaseException as exc: result['error']=exc
+        finally: done.set()
+    thread=threading.Thread(target=work,daemon=True);thread.start();cancelled=False
+    while not done.wait(5):
+        heartbeat()
+        try: export_update(task,phase)
+        except ExportCancelled: cancelled=True;cancel.set()
+    if cancelled: raise ExportCancelled()
+    if 'error' in result: raise result['error']
+    return result.get('value')
+
+
+def upload_export(task,directory,result):
+    archive=directory/'merged.zip'
+    if archive.is_symlink() or not archive.is_file() or Path(result.get('archive','')).resolve()!=archive.resolve(): raise ValueError('Merged export archive is unavailable')
+    size=archive.stat().st_size
+    def hash_file(cancel):
+        hasher=hashlib.sha256()
+        with archive.open('rb') as source:
+            while True:
+                if cancel.is_set(): raise ExportCancelled()
+                block=source.read(8*1024*1024)
+                if not block: break
+                hasher.update(block)
+        return hasher.hexdigest()
+    sha=wait_export_call(task,'hashing_export',hash_file)
+    endpoint=f"/api/v1/worker/tasks/{task['id']}/export"
+    state=retry_post(endpoint+'/begin',{'lease':task['lease'],'size':size,'sha256':sha});offset=state['offset']
+    last=time.monotonic()
+    with archive.open('rb') as source:
+        source.seek(offset)
+        while offset<size:
+            if time.monotonic()-last>=5:
+                heartbeat();export_update(task,'uploading_export',offset,size);last=time.monotonic()
+            block=source.read(min(1024*1024,size-offset))
+            if not block: raise ValueError('Merged export changed during upload')
+            response=retry_post(endpoint+'/chunk',{'lease':task['lease'],'offset':offset,'content':base64.b64encode(block).decode('ascii')})
+            offset=response['offset']
+    wait_export_call(task,'verifying_export',lambda cancel: retry_post(endpoint+'/finish',{'lease':task['lease']}))
+    return {'manifest':result.get('manifest',{}),'size':size,'sha256':sha}
 
 
 def cleanup_checkpoints(directory):
@@ -421,7 +481,14 @@ def main():
             task_active = WORK / 'active-task.json'
             if task_active.exists():
                 old=json.loads(task_active.read_text())
-                retry_post(f"/api/v1/worker/tasks/{old['id']}/update",{'lease':old['lease'],'state':'interrupted','error':'Worker restarted during task'})
+                try:
+                    retry_post(f"/api/v1/worker/tasks/{old['id']}/update",{'lease':old['lease'],'state':'interrupted','error':'Worker restarted during task'})
+                except urllib.error.HTTPError as exc:
+                    if exc.code not in (403,404): raise
+                if old.get('kind')=='model_export' and type(old.get('id')) is int:
+                    previous=WORK/'tasks'/str(old['id'])
+                    if not previous.is_symlink():
+                        shutil.rmtree(previous/'merged',ignore_errors=True);shutil.rmtree(previous/'adapter',ignore_errors=True);(previous/'merged.zip').unlink(missing_ok=True)
                 task_active.unlink()
             cards = heartbeat()
             recover()
@@ -433,9 +500,9 @@ def main():
             if job:
                 execute(job)
             else:
-                task=post('/api/v1/worker/tasks/claim',{'capabilities':['evaluation_comparison_v1']})['task']
+                task=post('/api/v1/worker/tasks/claim',{'capabilities':['evaluation_comparison_v1','chat_messages_v1','chat_stream_v1','merged_export_v1']})['task']
                 if task:
-                    task_active.write_text(json.dumps({'id':task['id'],'lease':task['lease']})); task_active.chmod(0o600)
+                    task_active.write_text(json.dumps({'id':task['id'],'lease':task['lease'],'kind':task['kind']})); task_active.chmod(0o600)
                     directory=WORK / 'tasks' / str(task['id']);directory.mkdir(parents=True,exist_ok=False)
                     payload=task['payload'];files=payload.pop('adapter_files',None)
                     if files:
@@ -446,17 +513,33 @@ def main():
                         payload['adapter_path']=str(adapter)
                     inp=directory / 'input.json';out=directory / 'result.json';inp.write_text(json.dumps(task));inp.chmod(0o600)
                     log=(directory / 'task.log').open('w')
-                    process=subprocess.Popen([sys.executable,str(WORKER_DIR / 'inference.py'),str(inp),str(out)],stdout=log,stderr=subprocess.STDOUT,text=True,start_new_session=True)
+                    process=subprocess.Popen([sys.executable,str(WORKER_DIR / ('merge_export.py' if task['kind']=='model_export' else 'inference.py')),str(inp),str(out)],stdout=log,stderr=subprocess.STDOUT,text=True,start_new_session=True)
                     progress=None
                     cancelling=False
+                    processed_lines=0
+                    last_task_heartbeat=time.monotonic()
+                    def drain_task_log():
+                        nonlocal processed_lines,progress
+                        lines=(directory / 'task.log').read_text(errors='replace').splitlines(keepends=True)
+                        if lines and not lines[-1].endswith(('\n','\r')): lines.pop()
+                        for line in lines[processed_lines:]:
+                            line=line.rstrip('\r\n')
+                            if line.startswith('LLM_TRON_PROGRESS '):
+                                try: progress=json.loads(line[len('LLM_TRON_PROGRESS '):])
+                                except ValueError: pass
+                            elif line.startswith('LLM_TRON_CHAT '):
+                                try: chunk=json.loads(line[len('LLM_TRON_CHAT '):])
+                                except ValueError: continue
+                                response=retry_post(f"/api/v1/worker/tasks/{task['id']}/update",{'lease':task['lease'],'state':'running','progress':{'event':'chat_stream','seq':chunk.get('seq'),'text':chunk.get('text')}})
+                                if response.get('state')!='running': return response
+                        processed_lines=len(lines)
+                        return None
                     try:
                         while process.poll() is None:
-                            time.sleep(5);heartbeat()
-                            for line in (directory / 'task.log').read_text(errors='replace').splitlines():
-                                if line.startswith('LLM_TRON_PROGRESS '):
-                                    try: progress=json.loads(line[len('LLM_TRON_PROGRESS '):])
-                                    except ValueError: pass
-                            response=retry_post(f"/api/v1/worker/tasks/{task['id']}/update",{'lease':task['lease'],'state':'running','progress':progress})
+                            time.sleep(1)
+                            if time.monotonic()-last_task_heartbeat>=5:
+                                heartbeat();last_task_heartbeat=time.monotonic()
+                            response=drain_task_log() or retry_post(f"/api/v1/worker/tasks/{task['id']}/update",{'lease':task['lease'],'state':'running','progress':progress})
                             if response.get('state') not in ('running', 'cancelling'):
                                 raise RuntimeError(f"Task lease is no longer active ({response.get('state')})")
                             if response.get('state')=='cancelling':
@@ -466,7 +549,10 @@ def main():
                                 try: process.wait(timeout=15)
                                 except subprocess.TimeoutExpired: os.killpg(process.pid,signal.SIGKILL);process.wait()
                                 break
-                        log.flush(); output=(directory / 'task.log').read_text()[-3000:]
+                        if not cancelling:
+                            final_response=drain_task_log()
+                            if final_response and final_response.get('state')=='cancelling': cancelling=True
+                        log.flush(); output='\n'.join(line for line in (directory / 'task.log').read_text(errors='replace').splitlines() if not line.startswith('LLM_TRON_CHAT '))[-3000:]
                     finally:
                         if process.poll() is None:
                             process.terminate()
@@ -474,7 +560,15 @@ def main():
                             except subprocess.TimeoutExpired: process.kill();process.wait()
                         log.close()
                     result=json.loads(out.read_text()) if process.returncode==0 and not cancelling else None
-                    retry_post(f"/api/v1/worker/tasks/{task['id']}/update",{'lease':task['lease'],'state':'cancelled' if cancelling else 'completed' if process.returncode==0 else 'failed','result':result,'error':output if process.returncode and not cancelling else ''})
+                    task_error=output if process.returncode and not cancelling else ''
+                    if task['kind']=='model_export' and result is not None:
+                        try: result=upload_export(task,directory,result)
+                        except ExportCancelled: cancelling=True;result=None
+                        except Exception as exc: task_error=f'Export failed: {type(exc).__name__}: {exc}';result=None
+                    final_state='cancelled' if cancelling else 'failed' if task_error else 'completed'
+                    retry_post(f"/api/v1/worker/tasks/{task['id']}/update",{'lease':task['lease'],'state':final_state,'result':result,'error':task_error})
+                    if task['kind']=='model_export':
+                        shutil.rmtree(directory/'merged',ignore_errors=True);shutil.rmtree(directory/'adapter',ignore_errors=True);(directory/'merged.zip').unlink(missing_ok=True)
                     task_active.unlink()
         except Exception as exc:
             print(f'Worker error: {type(exc).__name__}: {exc}', flush=True)

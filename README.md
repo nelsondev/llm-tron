@@ -9,8 +9,8 @@ Many training interfaces are designed to run alongside the GPU doing the work. L
 - Create projects and import or edit JSONL examples.
 - Freeze dataset versions with training, validation, and test splits.
 - Register models at pinned Hugging Face revisions and create LoRA training runs.
-- Compare configurations with parameter sweeps and follow worker activity.
-- Inspect validation loss, evaluate outputs, and download available artifacts.
+- Tune configurations with automatic studies and follow worker activity.
+- Inspect validation loss, compare outputs, chat with models, and export adapters or merged models.
 - Run the app and worker on your own infrastructure.
 
 ## Quick start
@@ -77,3 +77,9 @@ Validation loss and exact-match scores are useful signals, but reviewing generat
 - [Worker guide](docs/WORKER.md)
 - [Implementation guide](docs/LLM_UNDERSTANDING.md)
 - [Release workflow](docs/RELEASING.md)
+
+## Using trained models
+
+Open a project’s **Models & adapters** section to find registered base models and completed adapters. Right-click or hold a card for chat, evaluation, and download actions. Adapter ZIPs contain the adapter files and a provenance manifest; they still require their exact base-model revision.
+
+**Export merged model** queues a worker job that merges a LoRA adapter into its pinned base model and uploads a verified ZIP. Extract the ZIP and load the resulting folder with Hugging Face Transformers using `AutoTokenizer.from_pretrained(path)` and `AutoModelForCausalLM.from_pretrained(path)`. The download includes `llm-tron-manifest.json` with its source and software versions. Quantized base models, non-LoRA adapters, custom remote model code, and other export formats are not supported. The worker needs substantial free RAM and disk; the web service needs space for the archive. Both services must be updated to versions supporting merged export.

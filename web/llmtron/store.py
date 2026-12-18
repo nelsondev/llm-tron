@@ -58,6 +58,8 @@ def database(path):
     if 'human_reviewed_at' not in example_columns:
         db.execute('ALTER TABLE examples ADD COLUMN human_reviewed_at TEXT')
     db.execute('CREATE INDEX IF NOT EXISTS examples_review_order ON examples(project_id,human_verdict,id)')
+    # Finish schema initialization before callers begin their own transactions.
+    db.commit()
     try:
         yield db
         db.commit()

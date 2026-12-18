@@ -7,12 +7,15 @@ import os
 import re
 import secrets
 import threading
+import hashlib
+import tempfile
+import zipfile
 from datetime import timedelta
 from pathlib import Path
 
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError
-from flask import Flask, Response, jsonify, request, session
+from flask import Flask, Response, jsonify, request, session, send_file
 from flask_sock import Sock
 from simple_websocket import ConnectionClosed
 from flask_limiter import Limiter
@@ -285,7 +288,7 @@ def create_gateway(data_dir, core_address):
         return jsonify(password_policy())
 
     def proxy():
-        conn=http.client.HTTPConnection(core_address[0], core_address[1], timeout=90)
+        conn=http.client.HTTPConnection(core_address[0], core_address[1], timeout=900 if request.path.endswith('/export/finish') else 90)
         try:
             headers={key:value for key,value in request.headers if key.lower() in ('authorization','content-type','accept')}
             conn.request(request.method, request.full_path.rstrip('?'), body=request.get_data(), headers=headers)
@@ -449,6 +452,58 @@ def create_gateway(data_dir, core_address):
             pass
         finally:
             browser_slots.release()
+
+    @app.get('/api/v1/projects/<int:project_id>/runs/<int:run_id>/adapter.zip')
+    def download_adapter(project_id,run_id):
+        if not current_user.is_authenticated: return jsonify(error='Sign in required'),401
+        with database(root / 'llm-tron.sqlite3') as conn:
+            jobs.install(conn)
+            run=conn.execute("""SELECT r.name,r.base_model,r.config FROM runs r JOIN projects p ON p.id=r.project_id
+                WHERE r.id=? AND r.project_id=? AND r.status='completed' AND r.deleted_at IS NULL AND p.deleted_at IS NULL""",(run_id,project_id)).fetchone()
+            if not run: return jsonify(error='Run not found'),404
+            attempt=conn.execute("SELECT id FROM job_attempts WHERE run_id=? AND state='completed' ORDER BY id DESC LIMIT 1",(run_id,)).fetchone()
+            if not attempt: return jsonify(error='Adapter is unavailable'),404
+            files=conn.execute("SELECT name,size,sha256 FROM job_artifacts WHERE attempt_id=? AND name IN ('adapter/adapter_config.json','adapter/adapter_model.safetensors')",(attempt['id'],)).fetchall()
+            if len(files)!=2: return jsonify(error='Adapter is unavailable'),404
+            try: revision=json.loads(run['config']).get('model_revision')
+            except (TypeError,ValueError,AttributeError): revision=None
+            artifact_root=root/'artifacts';folder=artifact_root/str(attempt['id'])/'adapter'
+            if artifact_root.is_symlink() or folder.is_symlink() or (artifact_root/str(attempt['id'])).is_symlink(): return jsonify(error='Adapter is unavailable'),404
+            archive=tempfile.TemporaryFile(dir=root)
+            try:
+                with zipfile.ZipFile(archive,'w',compression=zipfile.ZIP_STORED,allowZip64=True) as bundle:
+                    for record in files:
+                        path=artifact_root/str(attempt['id'])/record['name']
+                        if path.is_symlink() or not path.is_file() or path.stat().st_size!=record['size']: raise ValueError('Adapter is unavailable')
+                        hasher=hashlib.sha256()
+                        with path.open('rb') as source,bundle.open(Path(record['name']).name,'w',force_zip64=True) as target:
+                            while True:
+                                block=source.read(1024*1024)
+                                if not block: break
+                                hasher.update(block);target.write(block)
+                        if hasher.hexdigest()!=record['sha256']: raise ValueError('Adapter integrity check failed')
+                    bundle.writestr('llm-tron-manifest.json',json.dumps({'base_model':run['base_model'],'base_revision':revision,'run_id':run_id,'attempt_id':attempt['id']},indent=2))
+                archive.seek(0)
+            except (OSError,ValueError,zipfile.BadZipFile) as exc:
+                archive.close();return jsonify(error=str(exc)),400
+        response=send_file(archive,as_attachment=True,download_name=f'llm-tron-adapter-{run_id}.zip',mimetype='application/zip',conditional=False)
+        response.call_on_close(archive.close);response.headers['Cache-Control']='no-store';return response
+
+    @app.get('/api/v1/projects/<int:project_id>/exports/<int:task_id>/download')
+    def download_model_export(project_id,task_id):
+        if not current_user.is_authenticated: return jsonify(error='Sign in required'),401
+        with database(root / 'llm-tron.sqlite3') as conn:
+            tasks.install(conn)
+            row=conn.execute("""SELECT e.size,e.sha256 FROM model_exports e JOIN worker_tasks t ON t.id=e.task_id
+                JOIN projects p ON p.id=t.project_id WHERE t.id=? AND t.project_id=? AND t.kind='model_export'
+                AND t.state='completed' AND t.deleted_at IS NULL AND p.deleted_at IS NULL AND e.complete=1""",(task_id,project_id)).fetchone()
+            if not row: return jsonify(error='Export not found'),404
+            directory=root/'exports';target=directory/(str(task_id)+'.zip')
+            if directory.is_symlink() or target.is_symlink() or not target.is_file() or target.stat().st_size!=row['size']:
+                return jsonify(error='Export file is unavailable'),404
+        response=send_file(target,as_attachment=True,download_name=f'llm-tron-merged-{task_id}.zip',mimetype='application/zip',conditional=True,etag=row['sha256'])
+        response.headers['Cache-Control']='no-store'
+        return response
 
     @app.route('/api/v1/worker/<path:subpath>', methods=['GET','POST','PUT','DELETE'])
     @csrf.exempt

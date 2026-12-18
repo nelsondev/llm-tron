@@ -12,6 +12,7 @@ def install(db):
         attempt_id INTEGER PRIMARY KEY, web_done INTEGER NOT NULL DEFAULT 0,
         worker_done INTEGER NOT NULL DEFAULT 0)''')
     db.execute('CREATE TABLE IF NOT EXISTS task_cleanup_queue (task_id INTEGER PRIMARY KEY)')
+    db.execute('CREATE TABLE IF NOT EXISTS export_cleanup_queue (task_id INTEGER PRIMARY KEY)')
     db.execute('''CREATE TABLE IF NOT EXISTS adapter_cleanup_queue (attempt_id INTEGER PRIMARY KEY, web_done INTEGER NOT NULL DEFAULT 0, worker_done INTEGER NOT NULL DEFAULT 0)''')
 
 
@@ -49,6 +50,7 @@ def remove_runs(db, run_ids):
         if dependent_tasks:
             db.execute('UPDATE task_counter SET value=MAX(value,?) WHERE id=1',(max(dependent_tasks),))
             db.executemany('INSERT OR IGNORE INTO task_cleanup_queue(task_id) VALUES (?)',[(x,) for x in dependent_tasks])
+            db.executemany('INSERT OR IGNORE INTO export_cleanup_queue(task_id) VALUES (?)',[(x,) for x in dependent_tasks])
             db.executemany('DELETE FROM worker_tasks WHERE id=?',[(x,) for x in dependent_tasks])
         db.execute('UPDATE attempt_counter SET value=MAX(value,?) WHERE id=1',(max(attempts),))
         db.executemany('INSERT OR IGNORE INTO run_cleanup_queue(attempt_id) VALUES (?)',[(x,) for x in attempts])
@@ -91,6 +93,7 @@ def remove_project(db, project_id):
     if task_ids:
         db.execute('UPDATE task_counter SET value=MAX(value,?) WHERE id=1',(max(task_ids),))
         db.executemany('INSERT OR IGNORE INTO task_cleanup_queue(task_id) VALUES (?)',[(task,) for task in task_ids])
+        db.executemany('INSERT OR IGNORE INTO export_cleanup_queue(task_id) VALUES (?)',[(task,) for task in task_ids])
         db.execute('DELETE FROM worker_tasks WHERE project_id=?',(project_id,))
     db.execute('DELETE FROM optimization_trials WHERE study_id IN (SELECT id FROM optimization_studies WHERE project_id=?)',(project_id,))
     db.execute('DELETE FROM optimization_studies WHERE project_id=?',(project_id,))
@@ -140,6 +143,14 @@ def clean_web(db, data_dir):
             continue
         db.execute('UPDATE adapter_cleanup_queue SET web_done=1 WHERE attempt_id=?',(row['attempt_id'],))
     db.execute('DELETE FROM adapter_cleanup_queue WHERE web_done=1 AND worker_done=1')
+    export_root=Path(data_dir)/'exports'
+    if not export_root.is_symlink():
+        for row in db.execute('SELECT task_id FROM export_cleanup_queue ORDER BY task_id LIMIT 50').fetchall():
+            try:
+                for suffix in ('.part','.zip'):
+                    (export_root / (str(row['task_id'])+suffix)).unlink(missing_ok=True)
+            except OSError: continue
+            db.execute('DELETE FROM export_cleanup_queue WHERE task_id=?',(row['task_id'],))
 
 
 

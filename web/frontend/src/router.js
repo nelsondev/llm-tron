@@ -2,6 +2,7 @@ import { createRouter, createWebHistory } from 'vue-router'
 
 export const routes = [
   { path: '/', name: 'dashboard' },
+  { path: '/dashboard', redirect: '/' },
   { path: '/projects', name: 'projects' },
   { path: '/collections/:groupId(\\d+)', name: 'project-group' },
   { path: '/models', name: 'models' },

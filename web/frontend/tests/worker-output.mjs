@@ -10,7 +10,7 @@ assert.equal(formatWorkerEvent('{"event":"checkpoint","step":60,"validation_loss
 assert.equal(formatWorkerEvent('{"event":"validation_progress","completed":2,"total":4}'),'validation: 2 / 4')
 assert.deepEqual(workerOutput({state:'offline',activity:{type:'training',events:['stale']}}),[])
 assert.deepEqual(workerOutput({state:'online',activity:{type:'task',progress:'{}'}}),[])
-assert.deepEqual(workerOutput({state:'online',activity:{type:'task',progress:'{"completed":2}'}}),['{"completed":2}'])
+assert.deepEqual(workerOutput({state:'online',activity:{type:'task',progress:'{"completed":2}'}}),[])
 assert.equal(workerOutput({state:'online',activity:{type:'training',events:Array.from({length:120},(_,i)=>String(i))}}).length,100)
 console.log('Worker output uses reported events and ignores stale offline activity')
 
@@ -24,3 +24,5 @@ const groupStats=workerTerminalStats({state:'online',activity:{type:'training',s
 assert.equal(groupStats.group.percent,15)
 assert.equal(groupStats.steps.percent,45)
 assert.equal(workerTerminalStats({state:'offline',activity:{group:{kind:'optuna',completed:5,total:10}}}).group,null)
+
+assert.deepEqual(workerOutput({state:'online',activity:{type:'task',kind:'playground',progress:'{"event":"chat_stream","text":"private response"}'}}),['Generating response'])

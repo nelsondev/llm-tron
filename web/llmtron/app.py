@@ -15,7 +15,7 @@ from urllib.error import URLError
 
 from .training_options import advanced_options
 from .store import database, require_project, project_data, project_icon, example_data, import_examples, create_version, canonical, next_example_id
-from . import jobs, tasks, optimization, worker_auth, activity_progress, storage_cleanup, validators
+from . import jobs, tasks, optimization, worker_auth, activity_progress, storage_cleanup, validators, chat, export_transfer
 from .model_search import search_models
 from .export_dataset import export_version
 from .validation import validate_label
@@ -260,23 +260,106 @@ def handler_for(db_path):
                         if not isinstance(capabilities,list) or len(capabilities)>16 or any(not isinstance(c,str) or len(c)>80 for c in capabilities): raise ValueError('Invalid worker capabilities')
                         task = tasks.claim(db,capabilities); db.commit()
                         if task and task['payload'].get('adapter_attempt_id'):
-                            attempt = task['payload']['adapter_attempt_id']
-                            files = {}
-                            for filename in ('adapter/adapter_config.json','adapter/adapter_model.safetensors'):
-                                record = db.execute('SELECT * FROM job_artifacts WHERE attempt_id=? AND name=?',(attempt,filename)).fetchone()
-                                target = Path(db_path).parent / 'artifacts' / str(attempt) / filename
-                                if record is None or not target.is_file():
-                                    raise ValueError('Adapter artifact is unavailable')
-                                content = target.read_bytes()
-                                if hashlib.sha256(content).hexdigest() != record['sha256']:
-                                    raise ValueError('Adapter integrity check failed')
-                                files[Path(filename).name] = base64.b64encode(content).decode('ascii')
-                            task['payload']['adapter_files'] = files
+                            attempt = task['payload']['adapter_attempt_id'];files = {}
+                            try:
+                                for filename in ('adapter/adapter_config.json','adapter/adapter_model.safetensors'):
+                                    record = db.execute('SELECT * FROM job_artifacts WHERE attempt_id=? AND name=?',(attempt,filename)).fetchone()
+                                    artifact_root=Path(db_path).parent/'artifacts';target=artifact_root/str(attempt)/filename
+                                    if record is None or artifact_root.is_symlink() or target.parent.is_symlink() or target.parent.parent.is_symlink() or target.is_symlink() or not target.is_file() or target.stat().st_size!=record['size'] or record['size']>MAX_ARTIFACT:
+                                        raise ValueError('Adapter artifact is unavailable')
+                                    content=target.read_bytes()
+                                    if hashlib.sha256(content).hexdigest()!=record['sha256']: raise ValueError('Adapter integrity check failed')
+                                    files[Path(filename).name]=base64.b64encode(content).decode('ascii')
+                            except (OSError,ValueError):
+                                tasks.update(db,task['id'],task['lease'],'failed',error='Adapter files are unavailable or failed integrity verification');db.commit();task=None
+                            if task: task['payload']['adapter_files']=files
                         return self.send_json(200, {'task':task})
+                    match_export=re.fullmatch(r'/api/v1/worker/tasks/(\d+)/export/(begin|chunk|finish)',path)
+                    if match_export and method=='POST':
+                        tid=int(match_export.group(1));data=self.read_json(max_bytes=2*1024*1024)
+                        with export_transfer.lock(tid):
+                            db.commit()
+                            if match_export.group(2)!='finish': db.execute('BEGIN IMMEDIATE')
+                            result=getattr(export_transfer,match_export.group(2))(db,Path(db_path).parent,tid,data)
+                            db.commit()
+                        return self.send_json(200,result)
                     match_task = re.fullmatch(r'/api/v1/worker/tasks/(\d+)/update', path)
                     if match_task and method == 'POST':
-                        data=self.read_json(); state=tasks.update(db,int(match_task.group(1)),data.get('lease'),data.get('state'),data.get('result'),data.get('error',''),data.get('progress')); db.commit()
+                        data=self.read_json();tid=int(match_task.group(1));state=tasks.update(db,tid,data.get('lease'),data.get('state'),data.get('result'),data.get('error',''),data.get('progress'))
+                        task_row=db.execute('SELECT kind FROM worker_tasks WHERE id=?',(tid,)).fetchone()
+                        if task_row and task_row['kind']=='model_export' and state in ('failed','cancelled','interrupted'):
+                            storage_cleanup.install(db);db.execute('INSERT OR IGNORE INTO export_cleanup_queue(task_id) VALUES (?)',(tid,))
+                        db.commit()
+                        if task_row and task_row['kind']=='model_export' and state in ('failed','cancelled','interrupted'): storage_cleanup.clean_web(db,Path(db_path).parent);db.commit()
                         return self.send_json(200, {'ok':True,'state':state})
+                    raise LookupError('Not found')
+                project_library_match=re.fullmatch(r'/api/v1/projects/(\d+)/(model-library|exports)(?:/(\d+)(?:/(cancel))?)?',path)
+                if project_library_match:
+                    pid=int(project_library_match.group(1));resource=project_library_match.group(2);identifier=project_library_match.group(3);operation=project_library_match.group(4)
+                    require_project(db,pid);jobs.install(db);tasks.install(db)
+                    if resource=='model-library' and method=='GET' and not identifier:
+                        page,size=pagination(parse_qs(parsed.query)) or (1,12);size=min(size,50)
+                        total=db.execute("SELECT count(*) FROM runs WHERE project_id=? AND deleted_at IS NULL AND status='completed'",(pid,)).fetchone()[0]
+                        rows=db.execute("""SELECT r.id,r.name,r.base_model,r.config,r.status,r.created_at,
+                            (SELECT id FROM job_attempts WHERE run_id=r.id AND state='completed' ORDER BY id DESC LIMIT 1) AS attempt_id
+                            FROM runs r WHERE r.project_id=? AND r.deleted_at IS NULL AND r.status='completed' ORDER BY r.id DESC LIMIT ? OFFSET ?""",(pid,size,(page-1)*size)).fetchall()
+                        adapters=[]
+                        for row in rows:
+                            item=dict(row)
+                            try: config=json.loads(item.pop('config'))
+                            except (TypeError,ValueError): config={}
+                            item['revision']=config.get('model_revision') if isinstance(config,dict) else None
+                            files=db.execute("SELECT id,name,size FROM job_artifacts WHERE attempt_id=? AND name IN ('adapter/adapter_config.json','adapter/adapter_model.safetensors') ORDER BY name",(item['attempt_id'],)).fetchall()
+                            item['files']=[dict(file) for file in files]
+                            artifact_root=Path(db_path).parent/'artifacts';folder=artifact_root/str(item['attempt_id'])/'adapter'
+                            try: item['available']=len(files)==2 and not artifact_root.is_symlink() and not folder.is_symlink() and not folder.parent.is_symlink() and all((artifact_root/str(item['attempt_id'])/file['name']).is_file() and not (artifact_root/str(item['attempt_id'])/file['name']).is_symlink() and (artifact_root/str(item['attempt_id'])/file['name']).stat().st_size==file['size'] for file in files)
+                            except OSError: item['available']=False
+                            item['size']=sum(file['size'] for file in files) if files else None
+                            model=db.execute('SELECT status,deleted_at FROM model_catalog WHERE model=? AND revision=?',(item['base_model'],item['revision'])).fetchone() if item['revision'] else None
+                            item['base_status']=('removed' if model and model['deleted_at'] else model['status'] if model else 'unregistered')
+                            adapters.append(item)
+                        return self.send_json(200,{'adapters':adapters,'total':total,'page':page,'page_size':size})
+                    if resource=='exports' and method=='GET' and not identifier:
+                        page,size=pagination(parse_qs(parsed.query)) or (1,12);size=min(size,50)
+                        total=db.execute("SELECT count(*) FROM worker_tasks WHERE project_id=? AND kind='model_export' AND deleted_at IS NULL",(pid,)).fetchone()[0]
+                        rows=db.execute("""SELECT t.id,t.state,t.error,t.progress,t.created_at,t.updated_at,t.payload,e.size,e.sha256,e.complete
+                            FROM worker_tasks t LEFT JOIN model_exports e ON e.task_id=t.id WHERE t.project_id=? AND t.kind='model_export' AND t.deleted_at IS NULL ORDER BY t.id DESC LIMIT ? OFFSET ?""",(pid,size,(page-1)*size)).fetchall()
+                        exports=[]
+                        for row in rows:
+                            item=dict(row);payload=json.loads(item.pop('payload'));item.update({k:payload.get(k) for k in ('model','revision','adapter_run_id','adapter_attempt_id','adapter_name')});exports.append(item)
+                        return self.send_json(200,{'exports':exports,'total':total,'page':page,'page_size':size,'max_bytes':export_transfer.maximum_size()})
+                    if resource=='exports' and method=='POST' and not identifier:
+                        if not training_enabled: return self.send_json(503,{'error':'Worker disabled'})
+                        data=self.read_json();run_id=data.get('run_id')
+                        if type(run_id) is not int: raise ValueError('Choose a completed training run')
+                        db.commit();db.execute('BEGIN IMMEDIATE')
+                        run=db.execute("SELECT * FROM runs WHERE id=? AND project_id=? AND status='completed' AND deleted_at IS NULL",(run_id,pid)).fetchone()
+                        if not run: raise ValueError('Completed run not found')
+                        try: config=json.loads(run['config']);revision=config.get('model_revision')
+                        except (TypeError,ValueError,AttributeError): revision=None
+                        if not isinstance(revision,str) or not re.fullmatch(r'[0-9a-f]{40}',revision): raise ValueError('A pinned model revision is required for export')
+                        attempt=db.execute("SELECT id FROM job_attempts WHERE run_id=? AND state='completed' ORDER BY id DESC LIMIT 1",(run_id,)).fetchone()
+                        if not attempt: raise ValueError('Completed adapter is unavailable')
+                        for filename in ('adapter/adapter_config.json','adapter/adapter_model.safetensors'):
+                            file=db.execute('SELECT sha256,size FROM job_artifacts WHERE attempt_id=? AND name=?',(attempt['id'],filename)).fetchone();artifact_root=Path(db_path).parent/'artifacts';target=artifact_root/str(attempt['id'])/filename
+                            if not file or artifact_root.is_symlink() or target.parent.is_symlink() or target.parent.parent.is_symlink() or target.is_symlink() or not target.is_file() or target.stat().st_size!=file['size'] or file['size']>MAX_ARTIFACT or hashlib.sha256(target.read_bytes()).hexdigest()!=file['sha256']: raise ValueError('A complete integrity-checked adapter is required')
+                        if db.execute("SELECT 1 FROM worker_tasks WHERE project_id=? AND kind='model_export' AND state IN ('queued','running','cancelling') AND json_valid(payload) AND json_extract(payload,'$.adapter_run_id')=? LIMIT 1",(pid,run_id)).fetchone(): raise ValueError('An export for this adapter is already queued or running')
+                        payload={'model':run['base_model'],'revision':revision,'adapter_attempt_id':attempt['id'],'adapter_run_id':run_id,'adapter_name':run['name'],'max_bytes':export_transfer.maximum_size()}
+                        tid=tasks.next_task_id(db);db.execute("INSERT INTO worker_tasks(id,project_id,kind,payload) VALUES (?,?,'model_export',?)",(tid,pid,canonical(payload)));db.commit()
+                        return self.send_json(201,{'id':tid,'state':'queued'})
+                    if resource=='exports' and identifier:
+                        tid=int(identifier);row=db.execute("SELECT state FROM worker_tasks WHERE id=? AND project_id=? AND kind='model_export' AND deleted_at IS NULL",(tid,pid)).fetchone()
+                        if not row: raise LookupError('Export not found')
+                        if method=='POST' and operation=='cancel':
+                            self.read_json();db.commit();db.execute('BEGIN IMMEDIATE')
+                            current=db.execute("SELECT state FROM worker_tasks WHERE id=? AND project_id=? AND kind='model_export'",(tid,pid)).fetchone()
+                            if not current or current['state'] not in ('queued','running'): raise ValueError('Export is not active')
+                            state='cancelled' if current['state']=='queued' else 'cancelling';db.execute('UPDATE worker_tasks SET state=?,updated_at=CURRENT_TIMESTAMP WHERE id=?',(state,tid));db.commit();return self.send_json(200,{'state':state})
+                        if method=='DELETE' and not operation:
+                            db.commit();db.execute('BEGIN IMMEDIATE');row=db.execute("SELECT state FROM worker_tasks WHERE id=? AND project_id=? AND kind='model_export'",(tid,pid)).fetchone()
+                            if not row: raise LookupError('Export not found')
+                            if row['state'] in ('queued','running','cancelling'): raise ValueError('Cancel the export and wait for it to stop')
+                            storage_cleanup.install(db);db.execute('INSERT OR IGNORE INTO export_cleanup_queue(task_id) VALUES (?)',(tid,));db.execute('INSERT OR IGNORE INTO task_cleanup_queue(task_id) VALUES (?)',(tid,));db.execute('UPDATE task_counter SET value=MAX(value,?) WHERE id=1',(tid,));db.execute('DELETE FROM worker_tasks WHERE id=?',(tid,));db.commit();storage_cleanup.clean_web(db,Path(db_path).parent);db.commit();return self.send_json(200,{'ok':True})
                     raise LookupError('Not found')
                 library_match=re.fullmatch(r'/api/v1/validator-library(?:/(\d+|validate))?',path)
                 if library_match:
@@ -339,6 +422,35 @@ def handler_for(db_path):
                     raise LookupError('Not found')
                 chain_match=re.fullmatch(r'/api/v1/projects/(\d+)/validators(?:/(\d+)(?:/versions/(\d+))?)?',path)
                 analysis_match=re.fullmatch(r'/api/v1/projects/(\d+)/tasks/(\d+)/validator-analyses(?:/(\d+))?',path)
+                comparison_examples_match=re.fullmatch(r'/api/v1/projects/(\d+)/tasks/(\d+)/examples',path)
+                if comparison_examples_match and method=='GET':
+                    pid,tid=map(int,comparison_examples_match.groups());require_project(db,pid);tasks.install(db)
+                    task=db.execute("SELECT result,state FROM worker_tasks WHERE id=? AND project_id=? AND kind='evaluation' AND deleted_at IS NULL",(tid,pid)).fetchone()
+                    if not task: raise LookupError('Evaluation not found')
+                    if task['state']!='completed' or not task['result']: raise ValueError('Wait for the evaluation to complete')
+                    query=parse_qs(parsed.query);page,size=pagination(query) or (1,10)
+                    if size>20: raise ValueError('Page size must be 20 or less')
+                    search=query.get('search',[''])[0].strip().casefold();choice=query.get('review',['all'])[0]
+                    if len(search)>200 or choice not in ('all','unreviewed','reviewed','base','adapter','both_good','both_bad','skip'): raise ValueError('Invalid comparison filter')
+                    result=json.loads(task['result']);examples=result.get('examples',[]) if isinstance(result,dict) else []
+                    if not isinstance(examples,list): examples=[]
+                    result_hash=hashlib.sha256(task['result'].encode('utf-8')).hexdigest()
+                    judgments={row['example_id']:row['choice'] for row in db.execute('SELECT example_id,choice FROM evaluation_judgments WHERE task_id=? AND result_hash=?',(tid,result_hash))}
+                    counts={key:0 for key in ('base','adapter','both_good','both_bad','skip')}
+                    for value in judgments.values():
+                        if value in counts: counts[value]+=1
+                    def matches(item):
+                        if not isinstance(item,dict): return False
+                        verdict=judgments.get(item.get('example_id'))
+                        if choice=='unreviewed' and verdict is not None: return False
+                        if choice=='reviewed' and (verdict is None or verdict=='skip'): return False
+                        if choice not in ('all','unreviewed','reviewed') and verdict!=choice: return False
+                        if not search: return True
+                        base=item.get('base') if isinstance(item.get('base'),dict) else {}
+                        return any(search in str(value or '').casefold() for value in (item.get('example_id'),item.get('input'),item.get('reference'),item.get('output'),base.get('output')))
+                    selected=[item for item in examples if matches(item)]
+                    return self.send_json(200,{'examples':selected[(page-1)*size:page*size], 'total':len(selected),'page':page,'page_size':size,
+                        'sample_total':len(examples),'counts':counts,'judgments':judgments,'result_hash':result_hash})
                 judgment_match=re.fullmatch(r'/api/v1/projects/(\d+)/tasks/(\d+)/judgments(?:/(\d+))?',path)
                 if judgment_match:
                     pid,tid=map(int,judgment_match.group(1,2));eid=judgment_match.group(3);require_project(db,pid);tasks.install(db)
@@ -420,6 +532,40 @@ def handler_for(db_path):
                             aid=db.execute('INSERT INTO validator_analyses(task_id,name,definition,results,result_hash,engine_version) VALUES (?,?,?,?,?,?)',(tid,name.strip(),canonical(definition),encoded,result_hash,('llmtron-validator-graph-v1/quickjs-0.31.0' if definition.get('graph')==1 else 'llmtron-validator-v1/quickjs-0.31.0'))).lastrowid;db.commit()
                             return self.send_json(201,{'id':aid})
                     raise LookupError('Not found')
+                conversation_match=re.fullmatch(r'/api/v1/projects/(\d+)/conversations(?:/(\d+))?',path)
+                if conversation_match:
+                    pid=int(conversation_match.group(1)); cid=conversation_match.group(2); require_project(db,pid); tasks.install(db)
+                    if method=='GET' and not cid:
+                        paging=pagination(parse_qs(parsed.query)) or (1,30); page,size=paging
+                        total=db.execute('SELECT count(*) FROM chat_conversations WHERE project_id=?',(pid,)).fetchone()[0]
+                        rows=db.execute("""SELECT c.id,c.title,c.created_at,c.updated_at,
+                            (SELECT COALESCE(t.state,turn.state) FROM chat_turns turn LEFT JOIN worker_tasks t ON t.id=turn.task_id WHERE turn.conversation_id=c.id ORDER BY turn.id DESC LIMIT 1) AS latest_state
+                            FROM chat_conversations c WHERE c.project_id=? ORDER BY c.updated_at DESC,c.id DESC LIMIT ? OFFSET ?""",(pid,size,(page-1)*size)).fetchall()
+                        return self.send_json(200,{'conversations':[dict(row) for row in rows],'total':total,'page':page,'page_size':size})
+                    if method=='POST' and not cid:
+                        data=self.read_json(); prompt=data.get('system_prompt','')
+                        if not isinstance(prompt,str) or len(prompt)>50000: raise ValueError('Invalid system prompt')
+                        cur=db.execute('INSERT INTO chat_conversations(project_id,system_prompt) VALUES (?,?)',(pid,prompt));db.commit()
+                        return self.send_json(201,dict(chat.get(db,pid,cur.lastrowid)))
+                    if cid and method=='GET':
+                        conversation=chat.get(db,pid,int(cid));query=parse_qs(parsed.query);raw=query.get('before',[None])[0]
+                        if raw is not None and (not raw.isdigit() or int(raw)<1): raise ValueError('Invalid conversation cursor')
+                        key=query.get('request_key',[None])[0]
+                        if key is not None:
+                            if not re.fullmatch(r'[A-Za-z0-9_-]{16,80}',key): raise ValueError('Invalid request identifier')
+                            row=db.execute('''SELECT c.*,COALESCE(t.state,c.state) AS current_state,COALESCE(t.error,c.error) AS current_error
+                                FROM chat_turns c LEFT JOIN worker_tasks t ON t.id=c.task_id WHERE c.conversation_id=? AND c.request_key=?''',(int(cid),key)).fetchone()
+                            return self.send_json(200,{'conversation':dict(conversation),'turns':[dict(row)] if row else [],'has_more':False,'next_before':None})
+                        turns,more=chat.conversation_turns(db,int(cid),20,int(raw) if raw else None)
+                        return self.send_json(200,{'conversation':dict(conversation),'turns':turns,'has_more':more,'next_before':turns[0]['id'] if more and turns else None})
+                    if cid and method=='PUT':
+                        data=self.read_json();name=chat.title(data.get('title'));chat.get(db,pid,int(cid))
+                        db.execute('UPDATE chat_conversations SET title=?,updated_at=CURRENT_TIMESTAMP WHERE id=?',(name,int(cid)));db.commit()
+                        return self.send_json(200,dict(chat.get(db,pid,int(cid))))
+                    if cid and method=='DELETE':
+                        db.commit();db.execute('BEGIN IMMEDIATE');chat.remove(db,pid,int(cid));db.commit()
+                        return self.send_json(200,{'ok':True})
+                    raise ValueError('Unsupported conversation operation')
                 if re.fullmatch(r'/api/v1/models(?:/\d+)?',path) or re.fullmatch(r'/api/v1/projects/\d+/tasks(?:/\d+(?:/(?:cancel|rerun))?)?',path):
                     tasks.install(db); jobs.install(db)
                     if method == 'POST' and not training_enabled:
@@ -474,6 +620,7 @@ def handler_for(db_path):
                             storage_cleanup.install(db)
                             db.execute('UPDATE task_counter SET value=MAX(value,?) WHERE id=1',(int(tid),))
                             db.execute('INSERT OR IGNORE INTO task_cleanup_queue(task_id) VALUES (?)',(int(tid),))
+                            db.execute('INSERT OR IGNORE INTO export_cleanup_queue(task_id) VALUES (?)',(int(tid),))
                             db.execute('DELETE FROM worker_tasks WHERE id=?',(tid,))
                         elif row['state']=='queued': db.execute("UPDATE worker_tasks SET state='cancelled',updated_at=CURRENT_TIMESTAMP WHERE id=?",(tid,))
                         elif row['state']=='running': db.execute("UPDATE worker_tasks SET state='cancelling',updated_at=CURRENT_TIMESTAMP WHERE id=?",(tid,))
@@ -485,7 +632,22 @@ def handler_for(db_path):
                             if not row: raise LookupError('Task not found')
                             if parse_qs(parsed.query).get('summary') == ['1']:
                                 return self.send_json(200,{'summary':task_card_summary(row)})
-                            return self.send_json(200,task_with_adapter(db,row,include_payload=True))
+                            value=task_with_adapter(db,row,include_payload=True)
+                            if row['kind']=='evaluation' and parse_qs(parsed.query).get('view')==['overview']:
+                                try: payload=json.loads(value.get('payload') or '{}')
+                                except (ValueError,TypeError): payload={}
+                                if not isinstance(payload,dict): payload={}
+                                payload.pop('examples',None);value['payload']=canonical(payload)
+                                try: result=json.loads(value.get('result') or '{}')
+                                except (ValueError,TypeError): result={}
+                                if not isinstance(result,dict): result={}
+                                result.pop('examples',None);value['result']=canonical(result)
+                                version=db.execute('SELECT name FROM versions WHERE id=? AND project_id=?',(payload.get('version_id'),pid)).fetchone()
+                                value['dataset_name']=version['name'] if version else None
+                            if row['kind']=='playground':
+                                turn=db.execute('SELECT output,stream_seq FROM chat_turns WHERE task_id=?',(tid,)).fetchone()
+                                if turn: value['partial_output']=turn['output'];value['stream_seq']=turn['stream_seq']
+                            return self.send_json(200,value)
                         query=parse_qs(parsed.query); paging=pagination(query)
                         kind=query.get('kind',[''])[0]
                         if kind not in ('','evaluation','playground'): raise ValueError('Invalid task kind')
@@ -536,6 +698,11 @@ def handler_for(db_path):
                         text=data.get('input')
                         if not isinstance(text,str) or not 1<=len(text.strip())<=50000: raise ValueError('Enter input text')
                         payload['input']=text
+                        messages=data.get('messages')
+                        if messages is not None:
+                            if not isinstance(messages,list) or not 1<=len(messages)<=40 or any(not isinstance(m,dict) or m.get('role') not in ('user','assistant') or not isinstance(m.get('content'),str) or not m['content'].strip() or len(m['content'])>50000 for m in messages) or messages[0]['role']!='user' or messages[-1]['role']!='user' or any(messages[i]['role']==messages[i-1]['role'] for i in range(1,len(messages))) or sum(len(m['content']) for m in messages)>100000:
+                                raise ValueError('Invalid conversation history')
+                            payload['messages']=[{'role':m['role'],'content':m['content']} for m in messages]
                     else:
                         vid=data.get('version_id'); count=data.get('samples',8)
                         if type(count) is not int or not 1<=count<=100: raise ValueError('Sample count must be 1 to 100')
@@ -544,8 +711,45 @@ def handler_for(db_path):
                         rows=[json.loads(r['snapshot']) for r in db.execute("SELECT snapshot FROM version_examples WHERE version_id=? AND split='valid' ORDER BY example_id",(vid,))]
                         if not rows: raise ValueError('No validation examples in version')
                         payload['examples']=random.Random(42).sample(rows,min(count,len(rows)));payload['version_id']=vid
-                    cur=db.execute('INSERT INTO worker_tasks(id,project_id,kind,payload) VALUES (?,?,?,?)',(tasks.next_task_id(db),pid,kind,canonical(payload)));db.commit()
-                    return self.send_json(201,{'id':cur.lastrowid,'state':'queued'})
+                    conversation_id=data.get('conversation_id');request_key=data.get('request_key')
+                    if conversation_id is not None:
+                        if kind!='playground' or type(conversation_id) is not int or not isinstance(request_key,str) or not re.fullmatch(r'[A-Za-z0-9_-]{16,80}',request_key): raise ValueError('Invalid conversation request')
+                        conversation=chat.get(db,pid,conversation_id)
+                        request_hash=hashlib.sha256(canonical({'input':payload['input'],'model':payload['model'],'revision':payload['revision'],'adapter_run_id':payload.get('adapter_run_id'),'system_prompt':payload['system_prompt'],'regenerate_turn_id':data.get('regenerate_turn_id')}).encode('utf-8')).hexdigest()
+                        existing=db.execute('SELECT * FROM chat_turns WHERE conversation_id=? AND request_key=?',(conversation_id,request_key)).fetchone()
+                        if existing:
+                            if existing['task_id'] is None: raise ValueError('This previous request is no longer available')
+                            if existing['request_hash'] and existing['request_hash']!=request_hash:
+                                raise ValueError('This request identifier was already used for different content')
+                            return self.send_json(200,{'id':existing['task_id'],'turn_id':existing['id'],'state':existing['state'],'conversation_id':conversation_id})
+                        if db.execute("SELECT 1 FROM chat_turns c JOIN worker_tasks t ON t.id=c.task_id WHERE c.conversation_id=? AND t.state IN ('queued','running','cancelling')",(conversation_id,)).fetchone(): raise ValueError('Wait for the current response or stop it before sending another')
+                        regenerate_of=data.get('regenerate_turn_id')
+                        if regenerate_of is not None:
+                            if type(regenerate_of) is not int: raise ValueError('Invalid response to regenerate')
+                            source=db.execute("SELECT id,input,regenerate_of FROM chat_turns WHERE id=? AND conversation_id=? AND state='completed' AND output IS NOT NULL",(regenerate_of,conversation_id)).fetchone()
+                            latest=db.execute("SELECT MAX(id) FROM chat_turns WHERE conversation_id=? AND state='completed' AND output IS NOT NULL",(conversation_id,)).fetchone()[0]
+                            if not source or source['id']!=latest or source['input']!=payload['input']: raise ValueError('Only the latest completed response can be regenerated')
+                            regenerate_of=source['regenerate_of'] or source['id']
+                        history_sql="""SELECT c.input,c.output FROM chat_turns c WHERE c.conversation_id=? AND c.state='completed' AND c.output IS NOT NULL
+                            AND c.id=(SELECT MAX(x.id) FROM chat_turns x WHERE x.conversation_id=c.conversation_id AND x.state='completed' AND x.output IS NOT NULL AND COALESCE(x.regenerate_of,x.id)=COALESCE(c.regenerate_of,c.id))"""
+                        params=[conversation_id]
+                        if regenerate_of is not None:
+                            history_sql+=' AND COALESCE(c.regenerate_of,c.id)<?';params.append(regenerate_of)
+                        previous=db.execute(history_sql+' ORDER BY COALESCE(c.regenerate_of,c.id)',params).fetchall()
+                        history=[]
+                        for turn in previous:
+                            history.extend([{'role':'user','content':turn['input']},{'role':'assistant','content':turn['output']}])
+                        history.append({'role':'user','content':payload['input']})
+                        if len(history)>40 or sum(len(m['content']) for m in history)>100000: raise ValueError('This conversation has reached its context limit. Start a new conversation to continue.')
+                        payload['messages']=history
+                    cur=db.execute('INSERT INTO worker_tasks(id,project_id,kind,payload) VALUES (?,?,?,?)',(tasks.next_task_id(db),pid,kind,canonical(payload)))
+                    turn_id=None
+                    if conversation_id is not None:
+                        turn_id=db.execute('INSERT INTO chat_turns(conversation_id,task_id,request_key,input,model,revision,adapter_run_id,adapter_attempt_id,adapter_name,regenerate_of,request_hash,system_prompt) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',(conversation_id,cur.lastrowid,request_key,payload['input'],payload['model'],payload['revision'],payload.get('adapter_run_id'),payload.get('adapter_attempt_id'),payload.get('adapter_name'),regenerate_of,request_hash,payload['system_prompt'])).lastrowid
+                        new_title=payload['input'].strip().split('\n',1)[0][:80] or 'New conversation'
+                        db.execute("UPDATE chat_conversations SET title=CASE WHEN title='New conversation' THEN ? ELSE title END,system_prompt=?,updated_at=CURRENT_TIMESTAMP WHERE id=?",(new_title,payload['system_prompt'],conversation_id))
+                    db.commit()
+                    return self.send_json(201,{'id':cur.lastrowid,'turn_id':turn_id,'state':'queued','conversation_id':conversation_id})
                 if path.startswith('/api/v1/worker/jobs'):
                     if not worker_auth.authorized(db, self.headers.get('Authorization', '')):
                         return self.send_json(401, {'error': 'Unauthorized'})
@@ -788,13 +992,13 @@ def handler_for(db_path):
                     return self.send_json(200, {'paused': data['paused']})
                 if path == '/api/v1/capabilities' and method == 'GET':
                     worker = db.execute("SELECT *, (julianday('now') - julianday(last_seen)) * 86400 AS age FROM worker_status WHERE id=1").fetchone()
-                    info = {'queue_paused': jobs.queue_paused(db), 'state': 'online' if worker and worker['age'] < 90 else 'offline', 'name': worker['name'] if worker else None, 'last_seen': worker['last_seen'] if worker else None, 'details': json.loads(worker['details']) if worker else {}}
+                    info = {'queue_paused': jobs.queue_paused(db), 'state': 'online' if worker and worker['age'] < 90 else 'offline', 'name': worker['name'] if worker else None, 'last_seen': worker['last_seen'] if worker else None, 'age_seconds':max(0,round(worker['age'])) if worker and worker['age'] is not None else None, 'details': json.loads(worker['details']) if worker else {}}
                     jobs.install(db); tasks.install(db)
-                    active_run = db.execute("SELECT r.id,r.name,r.project_id,r.status,r.config,p.name AS project_name FROM runs r JOIN projects p ON p.id=r.project_id WHERE r.status IN ('preparing','running','cancelling') ORDER BY r.id LIMIT 1").fetchone()
-                    active_task = db.execute("SELECT t.id,t.kind,t.project_id,t.state,t.progress,p.name AS project_name FROM worker_tasks t LEFT JOIN projects p ON p.id=t.project_id WHERE t.state IN ('running','cancelling') ORDER BY t.id LIMIT 1").fetchone()
+                    active_run = db.execute("SELECT r.id,r.name,r.project_id,r.status,r.config,r.pause_requested,r.pause_acknowledged,p.name AS project_name,(SELECT a.created_at FROM job_attempts a WHERE a.run_id=r.id ORDER BY a.id DESC LIMIT 1) AS started_at,(SELECT a.updated_at FROM job_attempts a WHERE a.run_id=r.id ORDER BY a.id DESC LIMIT 1) AS updated_at FROM runs r JOIN projects p ON p.id=r.project_id WHERE r.status IN ('preparing','running','cancelling') ORDER BY r.id LIMIT 1").fetchone()
+                    active_task = db.execute("SELECT t.id,t.kind,t.project_id,t.state,t.progress,t.started_at,t.updated_at,p.name AS project_name,(SELECT c.conversation_id FROM chat_turns c WHERE c.task_id=t.id) AS conversation_id FROM worker_tasks t LEFT JOIN projects p ON p.id=t.project_id WHERE t.state IN ('running','cancelling') AND t.deleted_at IS NULL ORDER BY t.id LIMIT 1").fetchone()
                     info['activity'] = None
                     if active_run:
-                        events = db.execute('SELECT e.message FROM job_events e JOIN job_attempts a ON a.id=e.attempt_id WHERE a.run_id=? ORDER BY e.id DESC LIMIT 100',(active_run['id'],)).fetchall()
+                        events = db.execute('SELECT e.message FROM job_events e WHERE e.attempt_id=(SELECT id FROM job_attempts WHERE run_id=? ORDER BY id DESC LIMIT 1) ORDER BY e.id DESC LIMIT 100',(active_run['id'],)).fetchall()
                         run_info = dict(active_run); config = json.loads(run_info.pop('config')); run_info['steps'] = config.get('steps', 10)
                         messages = [e['message'] for e in reversed(events)]
                         optimization.install(db)
@@ -802,7 +1006,14 @@ def handler_for(db_path):
                         run_info['current_step'] = activity_progress.latest_step(db, active_run['id'], messages)
                         info['activity'] = {'type':'training', **run_info, 'events':messages}
                     elif active_task:
-                        info['activity'] = {'type':'task', **dict(active_task)}
+                        task_info=dict(active_task)
+                        try:
+                            reported=json.loads(task_info.get('progress') or '{}')
+                            if isinstance(reported,dict) and reported.get('event')=='chat_stream': task_info['progress']=canonical({'phase':'generating'})
+                        except (TypeError,ValueError): task_info['progress']='{}'
+                        info['activity'] = {'type':'task', **task_info}
+                    info['queue'] = activity_progress.queued_work(db)
+                    info['recent_problem'] = activity_progress.recent_problem(db)
                     return self.send_json(200, {'worker': info, 'training': training_enabled, 'evaluation': bool(training_enabled and info['state'] == 'online' and 'inference_tasks_v1' in info['details'].get('capabilities', [])), 'export': False, 'dataset_export': True, 'vision_training': False})
                 group_match = re.fullmatch(r'/api/v1/project-groups(?:/(\d+))?', path)
                 if group_match:
@@ -987,6 +1198,11 @@ def handler_for(db_path):
                     metrics, _ = example_metrics(db, pid, include_ids=parse_qs(parsed.query).get('duplicates') == ['1'])
                     metrics['versions'] = db.execute('SELECT count(*) FROM versions WHERE project_id=? AND deleted_at IS NULL', (pid,)).fetchone()[0]
                     metrics['runs'] = db.execute('SELECT count(*) FROM runs WHERE project_id=? AND deleted_at IS NULL', (pid,)).fetchone()[0]
+                    metrics['completed_runs'] = db.execute("SELECT count(*) FROM runs WHERE project_id=? AND deleted_at IS NULL AND status='completed'",(pid,)).fetchone()[0]
+                    tasks.install(db)
+                    metrics['completed_evaluations'] = db.execute("SELECT count(*) FROM worker_tasks WHERE project_id=? AND kind='evaluation' AND state='completed' AND deleted_at IS NULL",(pid,)).fetchone()[0]
+                    metrics['empty_fields'] = db.execute("SELECT count(*) FROM examples WHERE project_id=? AND (length(trim(input))=0 OR length(trim(output))=0)",(pid,)).fetchone()[0]
+                    metrics['excluded'] = db.execute("SELECT count(*) FROM examples WHERE project_id=? AND human_verdict='rejected'",(pid,)).fetchone()[0]
                     return self.send_json(200, metrics)
                 if resource == 'prompts' and not item_id:
                     if method == 'GET':
@@ -1102,6 +1318,19 @@ def handler_for(db_path):
                         cur = db.execute('INSERT INTO examples (id,project_id,input,output,label_origin,review_state,group_key) VALUES (?,?,?,?,?,?,?)', (next_example_id(db),pid,*values))
                         db.commit()
                         return self.send_json(201, dict(db.execute('SELECT * FROM examples WHERE id=?', (cur.lastrowid,)).fetchone()))
+                    if method == 'DELETE' and item_id:
+                        data=self.read_json(); expected=data.get('expected')
+                        fields=('input','output','label_origin','review_state','group_key','human_verdict','human_reviewed_at')
+                        if not isinstance(expected,dict) or any(not isinstance(expected.get(k),str) for k in fields[:-1]) or (expected.get('human_reviewed_at') is not None and not isinstance(expected.get('human_reviewed_at'),str)):
+                            raise ValueError('Invalid example revision')
+                        db.commit();db.execute('BEGIN IMMEDIATE')
+                        current=db.execute('SELECT * FROM examples WHERE id=? AND project_id=?',(item_id,pid)).fetchone()
+                        if not current: raise LookupError('Example not found')
+                        if any(current[k]!=expected.get(k) for k in fields): raise ValueError('This example changed. Refresh it before removing it.')
+                        db.execute('UPDATE example_counter SET value=MAX(value,?) WHERE id=1',(item_id,))
+                        db.execute('DELETE FROM example_sources WHERE example_id=?',(item_id,))
+                        db.execute('DELETE FROM examples WHERE id=? AND project_id=?',(item_id,pid));db.commit()
+                        return self.send_json(200,{'ok':True})
                     if method == 'PUT' and item_id:
                         data = self.read_json()
                         values = example_data(data)
@@ -1166,14 +1395,39 @@ def handler_for(db_path):
                     jobs.install(db)
                     if parse_qs(parsed.query).get('summary') == ['1']:
                         return self.send_json(200,{'summary':run_card_summary(db,item_id)})
-                    events = db.execute('SELECT e.id,e.kind,e.message,e.created_at FROM job_events e JOIN job_attempts a ON a.id=e.attempt_id WHERE a.run_id=? ORDER BY e.id DESC LIMIT 200', (item_id,)).fetchall()
-                    artifacts = db.execute('SELECT f.id,f.name,f.size,f.sha256 FROM job_artifacts f JOIN job_attempts a ON a.id=f.attempt_id WHERE a.run_id=? ORDER BY f.id', (item_id,)).fetchall()
+                    events = db.execute('SELECT e.id,e.attempt_id,e.kind,e.message,e.created_at FROM job_events e JOIN job_attempts a ON a.id=e.attempt_id WHERE a.run_id=? ORDER BY e.id DESC LIMIT 200', (item_id,)).fetchall()
+                    artifacts = db.execute('SELECT f.id,f.attempt_id,f.name,f.size,f.sha256 FROM job_artifacts f JOIN job_attempts a ON a.id=f.attempt_id WHERE a.run_id=? ORDER BY f.id', (item_id,)).fetchall()
                     graph_events=[]
                     try: run_config=json.loads(run['config'])
                     except (ValueError,TypeError): run_config={}
                     if isinstance(run_config,dict) and run_config.get('checkpoint_validation'):
-                        graph_events=db.execute("SELECT e.id,e.kind,e.message,e.created_at FROM job_events e JOIN job_attempts a ON a.id=e.attempt_id WHERE a.run_id=? AND e.kind='log' AND instr(e.message,'\"validator_checkpoint\"')>0 ORDER BY e.id DESC LIMIT 200",(item_id,)).fetchall()
-                    return self.send_json(200, {'run': dict(run), 'events': [dict(row) for row in reversed(events)], 'validator_events':[dict(row) for row in reversed(graph_events)], 'artifacts': [dict(row) for row in artifacts]})
+                        graph_events=db.execute("SELECT e.id,e.attempt_id,e.kind,e.message,e.created_at FROM job_events e JOIN job_attempts a ON a.id=e.attempt_id WHERE a.run_id=? AND e.kind='log' AND instr(e.message,'\"validator_checkpoint\"')>0 ORDER BY e.id DESC LIMIT 200",(item_id,)).fetchall()
+                    optimization.install(db)
+                    attempt=db.execute('SELECT id,state,error FROM job_attempts WHERE run_id=? ORDER BY id DESC LIMIT 1',(item_id,)).fetchone()
+                    completed=db.execute("SELECT id FROM job_attempts WHERE run_id=? AND state='completed' ORDER BY id DESC LIMIT 1",(item_id,)).fetchone()
+                    version=db.execute('SELECT name FROM versions WHERE id=? AND project_id=?',(run['version_id'],pid)).fetchone()
+                    trial=db.execute('SELECT number,pruned_at_step FROM optimization_trials WHERE run_id=?',(item_id,)).fetchone()
+                    attempt_id=attempt['id'] if attempt else None
+                    truncated=bool(attempt_id and db.execute('SELECT 1 FROM job_events WHERE attempt_id=? ORDER BY id DESC LIMIT 1 OFFSET 200',(attempt_id,)).fetchone())
+                    checkpoint=db.execute("SELECT message FROM job_events WHERE attempt_id=? AND kind='log' AND instr(message, '\"checkpoint\"')>0 ORDER BY id DESC LIMIT 1",(attempt_id,)).fetchone() if attempt_id else None
+                    try: best=json.loads(checkpoint['message']) if checkpoint else {}
+                    except (TypeError,ValueError): best={}
+                    retained_id=completed['id'] if completed else None
+                    names={row['name'] for row in artifacts if row['attempt_id']==retained_id}
+                    adapter_available=run['status']=='completed' and {'adapter/adapter_config.json','adapter/adapter_model.safetensors'}.issubset(names)
+                    selected=None
+                    if adapter_available and 'manifest.json' in names:
+                        try:
+                            path=Path(db_path).parent / 'artifacts' / str(retained_id) / 'manifest.json'
+                            if path.stat().st_size<=1048576:
+                                value=json.loads(path.read_text()).get('selected_checkpoint')
+                                if type(value) is int and value>=0: selected=value
+                        except (OSError,ValueError,AttributeError): pass
+                    overview={'attempt_id':attempt_id,'attempt_error':attempt['error'] if attempt else '', 'dataset_name':version['name'] if version else None,
+                              'trial_number':trial['number'] if trial else None,'pruned_at_step':trial['pruned_at_step'] if trial else None,
+                              'events_truncated':truncated,'adapter_available':adapter_available,'adapter_attempt_id':retained_id if adapter_available else None,
+                              'selected_checkpoint':selected,'best_step':best.get('best_step'),'best_validation_loss':best.get('best_validation_loss')}
+                    return self.send_json(200, {'run': dict(run), 'events': [dict(row) for row in reversed(events)], 'validator_events':[dict(row) for row in reversed(graph_events)], 'artifacts': [dict(row) for row in artifacts], 'overview':overview})
                 if resource == 'runs' and item_id and method == 'DELETE':
                     jobs.install(db); tasks.install(db); optimization.install(db)
                     db.commit();db.execute('BEGIN IMMEDIATE')

@@ -104,6 +104,7 @@ def train(job_path, output_dir):
     output.mkdir(parents=True, exist_ok=False)
     set_seed(seed)
     model_id, revision = job['model'], job['revision']
+    print(json.dumps({'event':'phase','phase':'loading_tokenizer'}),flush=True)
     tokenizer = AutoTokenizer.from_pretrained(model_id, revision=revision, trust_remote_code=False)
     if not tokenizer.chat_template:
         raise ValueError('This tokenizer has no chat template; select a compatible instruction model')
@@ -122,6 +123,7 @@ def train(job_path, output_dir):
     attention=resolve_attention(settings,config)
     job['attention_implementation']=attention
     print(json.dumps({'event':'attention_implementation','implementation':attention}),flush=True)
+    print(json.dumps({'event':'phase','phase':'loading_model'}),flush=True)
     model = AutoModelForCausalLM.from_pretrained(model_id, revision=revision, config=config, torch_dtype=model_dtype(config, device), attn_implementation=attention, trust_remote_code=False)
     context_limit = getattr(model.config, 'max_position_embeddings', None)
     if isinstance(context_limit, int) and max_tokens > context_limit:
@@ -141,6 +143,7 @@ def train(job_path, output_dir):
     model.gradient_checkpointing_enable()
     model.enable_input_require_grads()
     model.to(device)
+    print(json.dumps({'event':'phase','phase':'training'}),flush=True)
     if advanced:
         train_advanced(torch, model, tokenizer, encoded, settings, device, output, job, lengths)
     else:
@@ -163,8 +166,12 @@ def train(job_path, output_dir):
             released=release_unused_cache(device,step)
             print(json.dumps({'step': step, 'loss': value, 'gpu_cache_released':released, **memory_metrics(device)}), flush=True)
             if step % max(1, steps // 2) == 0 or step == steps:
+                print(json.dumps({'event':'phase','phase':'saving_checkpoint'}),flush=True)
                 model.save_pretrained(output / f'checkpoint-{step}', safe_serialization=True)
+                print(json.dumps({'event':'phase','phase':'training'}),flush=True)
+        print(json.dumps({'event':'phase','phase':'validating'}),flush=True)
         validation_loss = evaluate(torch, model, encoded['valid'], device)
+        print(json.dumps({'event':'phase','phase':'saving_adapter'}),flush=True)
         model.save_pretrained(output / 'adapter', safe_serialization=True)
         write_manifest(output, job, settings, validation_loss)
         print(json.dumps({'status': 'completed', 'validation_loss': validation_loss}), flush=True)
@@ -290,6 +297,7 @@ def train_advanced(torch, model, tokenizer, encoded, settings, device, output, j
         released=release_unused_cache(device,step)
         print(json.dumps({'step':step,'loss':round(step_loss,5),'learning_rate':lr_used,'microbatch_size':microbatch_size,'gpu_cache_released':released,**memory_metrics(device)}),flush=True)
         if step % settings['eval_interval']==0 or step==steps:
+            print(json.dumps({'event':'phase','phase':'validating'}),flush=True)
             latest_loss=evaluate(torch,model,encoded['valid'],device)
             latest_step=step
             if latest_loss < best_loss:
@@ -298,6 +306,7 @@ def train_advanced(torch, model, tokenizer, encoded, settings, device, output, j
                 patience_best=latest_loss; stale_validations=0
             else:
                 stale_validations+=1
+            print(json.dumps({'event':'phase','phase':'saving_checkpoint'}),flush=True)
             model.save_pretrained(output/f'checkpoint-{step}',safe_serialization=True)
             state={'best_step':best_step,'latest_step':latest_step,'best_validation_loss':best_loss,
                    'latest_validation_loss':latest_loss,'policy':settings['checkpoint_policy']}
@@ -321,6 +330,7 @@ def train_advanced(torch, model, tokenizer, encoded, settings, device, output, j
     if (latest_step != steps and not stopped_early) or best_step is None:
         raise RuntimeError('Training did not complete its planned optimizer steps')
     selected=best_step if settings['checkpoint_policy']=='best_latest' or stopped_early else latest_step
+    print(json.dumps({'event':'phase','phase':'saving_adapter'}),flush=True)
     shutil.copytree(output/f'checkpoint-{selected}',output/'adapter')
     selected_loss=best_loss if selected==best_step else latest_loss
     write_manifest(output,job,settings,selected_loss,

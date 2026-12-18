@@ -1,4 +1,8 @@
 import os
+import io
+import json
+import hashlib
+import zipfile
 import tempfile
 import threading
 import unittest
@@ -33,6 +37,33 @@ class GatewayTest(unittest.TestCase):
         with self.app.test_request_context('/'):
             response=self.app.process_response(self.app.make_response('index'))
             self.assertNotIn('immutable',response.headers.get('Cache-Control',''))
+
+    def test_export_downloads_require_auth_and_keep_provenance(self):
+        from llmtron.store import database,canonical
+        from llmtron import jobs,tasks
+        data={'username':'admin','password':'a-strong-passphrase','registration_policy':'admin'}
+        with database(Path(self.tmp.name)/'llm-tron.sqlite3') as conn:
+            jobs.install(conn);tasks.install(conn)
+            conn.execute("INSERT INTO projects(id,name,description,task_type) VALUES (1,'p','','text')")
+            conn.execute("INSERT INTO versions(id,project_id,name,seed,sha256) VALUES (1,1,'v','1','hash')")
+            conn.execute("INSERT INTO runs(id,project_id,version_id,name,base_model,config,status) VALUES (1,1,1,'r','example/model',?,'completed')",(canonical({'model_revision':'a'*40}),))
+            conn.execute("INSERT INTO job_attempts(id,run_id,lease_hash,state) VALUES (1,1,'hash','completed')")
+            for name in ('adapter_config.json','adapter_model.safetensors'):
+                body=name.encode();path=Path(self.tmp.name)/'artifacts'/'1'/'adapter'/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_bytes(body)
+                conn.execute('INSERT INTO job_artifacts(attempt_id,name,sha256,size) VALUES (1,?,?,?)',('adapter/'+name,hashlib.sha256(body).hexdigest(),len(body)))
+            conn.execute("INSERT INTO worker_tasks(id,project_id,kind,payload,state) VALUES (1,1,'model_export','{}','completed')")
+            body=b'merged-archive';sha=hashlib.sha256(body).hexdigest();conn.execute('INSERT INTO model_exports(task_id,size,sha256,complete) VALUES (1,?,?,1)',(len(body),sha))
+            path=Path(self.tmp.name)/'exports'/'1.zip';path.parent.mkdir();path.write_bytes(body)
+        export='/api/v1/projects/1/exports/1/download';adapter='/api/v1/projects/1/runs/1/adapter.zip'
+        self.assertEqual(self.client.get(export).status_code,401);self.assertEqual(self.client.get(adapter).status_code,401)
+        self.assertEqual(self.client.post('/api/v1/auth/setup',json=data,headers={'X-CSRFToken':self.csrf()}).status_code,201)
+        response=self.client.get(export,headers={'Range':'bytes=1-4'});self.assertEqual(response.status_code,206);self.assertEqual(response.data,body[1:5]);self.assertEqual(response.headers['Cache-Control'],'no-store')
+        self.assertEqual(self.client.get('/api/v1/projects/2/exports/1/download').status_code,404)
+        response=self.client.get(adapter);self.assertEqual(response.status_code,200)
+        with zipfile.ZipFile(io.BytesIO(response.data)) as archive:
+            self.assertEqual(archive.read('adapter_config.json'),b'adapter_config.json');manifest=json.loads(archive.read('llm-tron-manifest.json'));self.assertEqual(manifest['base_revision'],'a'*40)
+        (Path(self.tmp.name)/'artifacts'/'1'/'adapter'/'adapter_model.safetensors').write_bytes(b'corrupt')
+        self.assertEqual(self.client.get(adapter).status_code,400)
 
     def test_setup_csrf_and_worker_are_separate(self):
         self.assertEqual(self.client.get('/healthz').status_code,200)

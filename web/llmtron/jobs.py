@@ -36,6 +36,7 @@ def install(db):
     if not db.execute('SELECT 1 FROM run_counter WHERE id=1').fetchone():
         db.execute('INSERT OR IGNORE INTO run_counter(id,value) SELECT 1,COALESCE(MAX(id),0) FROM runs')
     db.execute('CREATE INDEX IF NOT EXISTS runs_project_order ON runs(project_id,id DESC)')
+    db.execute("CREATE INDEX IF NOT EXISTS runs_queue_order ON runs(status,id) WHERE deleted_at IS NULL")
     db.execute('CREATE INDEX IF NOT EXISTS job_attempts_run_order ON job_attempts(run_id,id DESC)')
     db.execute('CREATE INDEX IF NOT EXISTS job_events_attempt_order ON job_events(attempt_id,id)')
     db.execute("""CREATE INDEX IF NOT EXISTS job_events_validation ON job_events(attempt_id,id) WHERE kind='log' AND instr(message, '"validation_loss"') > 0""")

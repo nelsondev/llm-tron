@@ -36,7 +36,7 @@ class ComparisonTests(unittest.TestCase):
         self.assertEqual(result['aggregate']['exact_match'], 1)
         self.assertEqual(result['examples'][1]['base']['output'], 'answer')
         progress = [json.loads(line.removeprefix('LLM_TRON_PROGRESS ')) for line in log.getvalue().splitlines()]
-        self.assertEqual([p['completed'] for p in progress], [1,2,3,4])
+        self.assertEqual([p['completed'] for p in progress], [0,1,2,3,4])
         self.assertTrue(all(p['total']==4 for p in progress))
 
     def test_claim_requires_capability_and_completion_requires_both_sides(self):
