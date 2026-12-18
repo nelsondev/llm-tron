@@ -1435,3 +1435,21 @@ input[type=checkbox], input[type=radio], input[type=range] { accent-color:var(--
 }
 .tour-card:focus { outline:none; }
 .sidebar-project-link.sidebar-model--active > svg { color:var(--selection); }
+
+.validator-overview { display:flex; flex-wrap:wrap; gap:.8rem 1.5rem; align-items:center; padding:.9rem 1rem; border:1px solid var(--ui-rule); border-radius:.7rem; background:#1d1a24; }
+.validator-overview > div:first-child { flex:1 1 150px; }
+.validator-overview > div:first-child strong { color:#eeeaf1; font-size:.85rem; }
+.validator-overview p,.validator-overview__side > span,.validator-overview__side small { color:#aaa3b3; font-size:.7rem; }
+.validator-overview__side { display:grid; gap:.2rem; font-size:.75rem; }
+.validator-overview__passed { color:#8fe0ae; }.validator-overview__failed { color:#f3a4aa; }
+.validator-result-heading { display:flex; align-items:center; justify-content:space-between; gap:.75rem; margin-top:.4rem; }
+.validator-result-heading h4 { color:#eeeaf1; font-size:.85rem; font-weight:600; }.validator-result-heading h4 span { color:#aaa3b3; font-weight:400; }
+.validator-result-heading .field { min-width:135px; }
+.validator-result-badges { display:flex; flex-wrap:wrap; justify-content:flex-end; gap:.3rem; }
+.validator-result-badge { flex:none; border:1px solid #554f5c; border-radius:999px; padding:.2rem .48rem; color:#c4bdcb; font-size:.65rem; font-weight:600; white-space:nowrap; }
+.validator-result-badge--pass { color:#9aebbb; border-color:#4d8464; background:#27473555; }.validator-result-badge--fail,.validator-result-badge--error { color:#f2a9ad; border-color:#8c555d; background:#512a3255; }
+.validator-check-details { margin-top:.8rem; color:#aaa3b3; font-size:.75rem; }.validator-check-details > summary { cursor:pointer; color:#c6c0cc; padding:.45rem 0; font-weight:600; }.validator-check-details > .validator-summary { margin-top:.5rem; }
+@media(max-width:640px) { .validator-result-badges { max-width:46%; }.validator-result-badge { font-size:.6rem; }.validator-result-heading .field { min-width:110px; } }
+.validator-result-badge--advisory { font-weight:400; }
+.validator-result-badges { max-width:60%; }
+@media(max-width:640px) { .validator-result-badges { max-width:52%; } .validator-result-badge--advisory { white-space:normal; text-align:right; } }
