@@ -42,7 +42,7 @@ SOFTWARE.
 <div><small>Open source · Self-hosted</small>
 <h1>Fine-tune a model.<br><b>See what changed.</b></h1>
 <p>Train a LoRA adapter on your examples, then compare its answers with the base model on the same prompts. Build visual checks for the details your users count on.</p>
-<a class="primary button" href="#validator">Try the validator demo ↓</a>
+<a class="primary button" href="#validator">Explore the node editor ↓</a>
 </div>
 <div class="panel install">
 <div class="row"><h2><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m6.75 7.5 3 2.25-3 2.25m4.5 0h3m-9 8.25h13.5A2.25 2.25 0 0 0 21 18V6a2.25 2.25 0 0 0-2.25-2.25H5.25A2.25 2.25 0 0 0 3 6v12a2.25 2.25 0 0 0 2.25 2.25Z"/></svg> Install with Docker</h2><small>v1.0</small></div>
@@ -78,23 +78,30 @@ SOFTWARE.
 <details><summary>Connecting from another machine?</summary>
 <p>After local setup, recreate the app container with the same data volume and a reachable binding such as <code>-p 192.168.1.10:8765:8765</code>. Substitute your host’s LAN IP in both commands. Use HTTP only on trusted networks. See the <a href="https://github.com/nelsondev/llm-tron/blob/main/docs/README.md">HTTPS guide ↗</a>.</p></details>
 </div></section>
-<section id="validator"><div class="wrap split">
-<div><small>Visual validator graph editor</small>
-<h2>Define a good answer<br><b>one check at a time.</b></h2>
-<p>A support bot can return valid JSON and still leave the ticket category blank. Connect checks on a canvas, combine them with AND or OR, and step through each answer to find where it failed.</p>
-<p>Add custom JavaScript, embedding similarity or an API judge. Save the graph for future evaluations, test it in chat or monitor it at training checkpoints.</p>
+<section id="validator"><div class="wrap">
+<small>Visual programming · Validator</small>
+<h2>Program your own <b>evaluation graph.</b></h2>
+<p>Wire model outputs into checks, route pass and fail paths, and combine results with logic gates. Step through a response node by node to see exactly why it passed.</p>
+<div class="studio">
+<div class="row"><h3>Ticket classifier <small>Interactive demo</small></h3><button id="reset">Reset graph ↺</button></div>
+<div class="board">
+<svg id="wires" aria-hidden="true"></svg>
+<div class="node source"><strong>Model output</strong>
+<textarea aria-label="Model output" id="response" spellcheck="false">{"category":"",
+ "priority":2}</textarea></div>
+<div class="node parse"><strong>Parse JSON</strong><output></output></div>
+<div class="node check"><strong>Nonempty field</strong><code>category</code><output></output></div>
+<div class="node check"><strong>Field type</strong><code>priority · number</code><output></output></div>
+<div class="node result"><strong>Validation result</strong>
+<select aria-label="Combine checks"><option>All (AND)</option><option>Any (OR)</option></select><output></output></div>
 </div>
-<div class="panel demo">
-<div class="row"><h3><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M7.217 10.907a2.25 2.25 0 1 0 0 2.186m0-2.186c.18.324.283.696.283 1.093s-.103.77-.283 1.093m0-2.186 9.566-5.314m-9.566 7.5 9.566 5.314m0 0a2.25 2.25 0 1 0 3.935 2.186 2.25 2.25 0 0 0-3.935-2.186Zm0-12.814a2.25 2.25 0 1 0 3.933-2.185 2.25 2.25 0 0 0-3.933 2.185Z"/></svg> Ticket classifier</h3><small>Interactive example</small></div>
-<label for="response">Model output · edit the JSON</label>
-<textarea id="response" spellcheck="false">{"category": "", "priority": 2}</textarea>
-<button id="sample" hidden>Load passing example →</button>
-<div class="canvas">
-<div>Parse JSON <output></output></div>
-<div class="branches"><div>Nonempty field<code>category</code><output></output></div>
-<div>Field type<code>priority · number</code><output></output></div></div>
-<div>Validation result · AND <output></output></div>
-</div><p role="status" id="reason">Both checks must pass. The category is empty.</p>
+<div class="row"><span id="reason" role="status"></span><button id="sample">Change sample</button></div>
+</div>
+<p>Try switching AND to OR. To rewire a check, select its output dot and then a result input. Select a connected input to unplug it.</p>
+<div class="columns">
+<div><h3>Build with nodes</h3><p>Extract JSON fields, transform lists, compare numbers or write a custom JavaScript expression.</p></div>
+<div><h3>Score meaning</h3><p>Connect an embedding service, a cross-encoder or an API judge. Turn a numeric score into a branch with a threshold.</p></div>
+<div><h3>Reuse the graph</h3><p>Save graphs to the shared library, run them on chat replies and saved evaluations, or track checks at training checkpoints.</p></div>
 </div></div></section>
 <section class="wrap" id="workflow"><small>Project workflow</small><h2>From examples to an adapter</h2>
 <div class="columns"><div><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20.25 6.375c0 2.278-3.694 4.125-8.25 4.125S3.75 8.653 3.75 6.375m16.5 0c0-2.278-3.694-4.125-8.25-4.125S3.75 4.097 3.75 6.375m16.5 0v11.25c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125V6.375m16.5 0v3.75m-16.5-3.75v3.75m16.5 0v3.75C20.25 16.153 16.556 18 12 18s-8.25-1.847-8.25-4.125v-3.75m16.5 0c0 2.278-3.694 4.125-8.25 4.125s-8.25-1.847-8.25-4.125"/></svg><h3>Prepare the data</h3><p>Import JSONL, review examples and freeze a dataset version with separate training, validation and test splits.</p></div>

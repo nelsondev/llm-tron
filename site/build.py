@@ -8,6 +8,9 @@ output = root / 'dist'
 if output.exists():
     shutil.rmtree(output)
 output.mkdir()
-for name in ('index.html', 'styles.css', 'site.js'):
-    shutil.copy2(root / name, output / name)
-print(f'Static site built in {output}')
+html = (root / 'index.html').read_text()
+css = (root / 'styles.css').read_text()
+js = (root / 'site.js').read_text()
+html = html.replace('<link rel="stylesheet" href="./styles.css">', f'<style>{css}</style>')
+html = html.replace('<script src="./site.js" defer></script>', '')
+(output / 'index.html').write_text(html.replace('</body>', f'<script>{js}</script></body>'))

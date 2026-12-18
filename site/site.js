@@ -42,30 +42,101 @@ steps.forEach((step, index) => {
 tabs.hidden = false;
 showStep(0);
 
+const board = document.querySelector('.board');
+const nodes = [...board.querySelectorAll('.node')];
+const wires = document.querySelector('#wires');
 const response = document.querySelector('#response');
-const sample = document.querySelector('#sample');
-function validate() {
+const gate = board.querySelector('select');
+const reason = document.querySelector('#reason');
+const mobile = matchMedia('(max-width:960px)');
+let links = [2, 3];
+let pending = null;
+
+function port(index, input, label, click) {
+  const el = document.createElement(click ? 'button' : 'span');
+  el.className = 'port' + (input ? ' input' : '') + (click ? '' : ' fixed');
+  if (click) {
+    el.setAttribute('aria-label', label);
+    el.title = label;
+    el.onclick = click;
+  }
+  nodes[index].append(el);
+  return el;
+}
+const outputs = nodes.slice(0,4).map((node,i) => port(i,false,
+  node.querySelector('strong').textContent + ' output', i < 2 ? null : () => {
+    pending = pending === i ? null : i;
+    update();
+  }));
+const inputs = [1,2,3].map(i => port(i,true));
+const sockets = [0,1].map(i => port(4,true,'Result input ' + (i+1),() => {
+  if (pending !== null && links[1-i] === pending) links[1-i] = links[i];
+  links[i] = pending;
+  pending = null;
+  update();
+}));
+
+function draw() {
+  const vertical = mobile.matches;
+  sockets.forEach((el,i) => {
+    el.style.top = vertical ? '0' : (35+i*30)+'%';
+    el.style.left = vertical ? (30+i*40)+'%' : '0';
+  });
+  const bounds = board.getBoundingClientRect();
+  function point(el) {
+    const rect = el.getBoundingClientRect();
+    return [rect.left + rect.width/2 - bounds.left, rect.top + rect.height/2 - bounds.top - board.clientTop];
+  }
+  wires.replaceChildren();
+  function connect(from,to) {
+    const [x,y] = point(from), [a,b] = point(to);
+    const mx = (a+x)/2, my = (b+y)/2;
+    const controls = vertical ? [x,my,a,my] : [mx,y,mx,b];
+    const path = document.createElementNS(wires.namespaceURI,'path');
+    path.setAttribute('d', 'M'+[x,y]+' C'+[...controls,a,b]);
+    path.setAttribute('stroke','#77d9aa');
+    path.setAttribute('stroke-width','2');
+    wires.append(path);
+  }
+  inputs.forEach((el,i) => connect(outputs[i ? 1 : 0],el));
+  links.forEach((id,i) => { if (id !== null) connect(outputs[id],sockets[i]); });
+}
+
+function update() {
   let value;
   try { value = JSON.parse(response.value); } catch { value = undefined; }
   const parsed = value !== undefined;
-  const category = typeof value?.category === 'string' && !!value.category.trim();
-  const priority = typeof value?.priority === 'number';
-  const passed = category && priority;
-  const results = [parsed, category, priority, passed];
-  document.querySelectorAll('.canvas output').forEach((node, index) => {
-    const state = !parsed && index ? 'Skipped' : results[index] ? 'Pass' : 'Fail';
-    node.dataset.state = state;
-    node.textContent = state;
+  const checks = [typeof value?.category === 'string' && !!value.category.trim(), typeof value?.priority === 'number'];
+  const active = links.filter(id => id !== null).map(id => checks[id-2]);
+  const pass = gate.selectedIndex ? active.some(Boolean) : active.every(Boolean);
+  const states = [parsed,...checks,pass];
+  board.querySelectorAll('output').forEach((el,i) => {
+    const skipped = (i && !parsed) || (i === 3 && !active.length);
+    el.textContent = el.dataset.state = skipped ? 'Skipped' : states[i] ? 'Pass' : 'Fail';
   });
-  document.querySelector('#reason').textContent = !parsed ? 'Fix the JSON syntax to run both field checks.'
-    : !category ? 'Enter a category such as billing.'
-    : !priority ? 'Use a number for priority, such as 2.' : 'Both checks passed. The ticket has a category and a numeric priority.';
-  sample.textContent = passed ? 'Load failing example →' : 'Load passing example →';
-  sample.onclick = () => {
-    response.value = JSON.stringify({category: passed ? '' : 'billing', priority: 2});
-    validate();
-  };
+  outputs.slice(2).forEach((el,i) => el.setAttribute('aria-pressed',pending === i+2));
+  reason.textContent = pending !== null ? 'Choose a result input to connect. Escape cancels.'
+    : !active.length ? 'Connect a check to a result input.'
+    : !parsed ? 'Invalid JSON. Field checks skipped.'
+    : (pass ? 'Pass' : 'Fail') + ' · ' + active.filter(Boolean).length + ' of ' + active.length + ' connected checks passed.';
+  draw();
 }
-sample.hidden = false;
-response.oninput = validate;
-validate();
+response.oninput = gate.onchange = update;
+document.querySelector('#sample').onclick = () => {
+  response.value = response.value === response.defaultValue ? '{"category":"billing","priority":2}' : response.defaultValue;
+  update();
+};
+document.querySelector('#reset').onclick = () => {
+  links = [2,3];
+  pending = null;
+  response.value = response.defaultValue;
+  gate.selectedIndex = 0;
+  update();
+};
+document.addEventListener('keydown', event => {
+  if (event.key === 'Escape') { pending = null; update(); }
+});
+const observer = new ResizeObserver(draw);
+[board,...nodes].forEach(el => observer.observe(el));
+mobile.onchange = draw;
+update();
