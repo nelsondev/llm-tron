@@ -25,3 +25,5 @@ web/frontend/.vite/
 .DS_Store
 .vscode/
 .idea/
+
+site/dist/
