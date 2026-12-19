@@ -193,3 +193,54 @@ const observer = new ResizeObserver(draw);
 [board,...nodes].forEach(el => observer.observe(el));
 mobile.onchange = draw;
 loadGraph(0);
+
+// Advance only while the illustrated run is in view.
+const journey = document.querySelector('.journey');
+const stages = journey.querySelectorAll('.pipeline button');
+const frames = journey.querySelectorAll('article');
+const playback = document.querySelector('#playback');
+const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+let stage = 0;
+let playing = !reduced.matches;
+let visible = false;
+let timer;
+
+function showStage(index) {
+  stage = index;
+  stages.forEach((button, i) => {
+    button.setAttribute('aria-pressed', i === stage);
+    frames[i].setAttribute('aria-hidden', i !== stage);
+  });
+}
+
+function syncPlayback() {
+  clearInterval(timer);
+  playback.hidden = false;
+  playback.textContent = playing ? 'Ⅱ Pause' : '▷ Play';
+  journey.classList.toggle('paused', !playing);
+  if (playing && visible && !document.hidden) {
+    timer = setInterval(() => showStage((stage + 1) % stages.length), 8000);
+  }
+}
+
+stages.forEach((button, i) => {
+  button.onclick = () => {
+    playing = false;
+    syncPlayback();
+    showStage(i);
+  };
+});
+playback.onclick = () => {
+  playing = !playing;
+  syncPlayback();
+};
+reduced.addEventListener('change', () => {
+  playing = !reduced.matches;
+  syncPlayback();
+});
+document.addEventListener('visibilitychange', syncPlayback);
+showStage(0);
+new IntersectionObserver(([entry]) => {
+  visible = entry.intersectionRatio >= 0.45;
+  syncPlayback();
+}, { threshold: 0.45 }).observe(journey);

@@ -163,3 +163,49 @@ footer.wrap {padding-block:36px}
   .board {padding-block:32px}
   h1 {font-size:min(7.7vw,44px)}
 }
+
+/* Illustrated training sequence */
+.journey {margin:38px 0 72px;border:1px solid var(--line);background:var(--panel)}
+.journey>.row {padding:10px 4%;flex-wrap:wrap;gap:4px}
+#playback {font-size:13px;color:#d6d3df}
+.pipeline {display:grid;grid-template-columns:repeat(4,1fr);padding:32px 2%;background:radial-gradient(#31303b 1px,transparent 1px) center/20px 20px #100f17;border-block:1px solid var(--line)}
+.pipeline button {display:block;position:relative;color:#bebaca;font-size:15px;font-weight:600;padding:10px 0}
+.pipeline span {font:12px var(--mono);color:#99b3cb;margin-right:4px}
+.pipeline svg {display:block;width:68%;max-width:160px;height:auto;margin:0 auto 18px;fill:#1d2230;stroke:#7992ab;stroke-width:1.7;stroke-linejoin:round;stroke-linecap:round}
+.pipeline button:not(:last-child)::after {content:"";position:absolute;top:41%;left:76%;width:48%;height:2px;background:#414655}
+.pipeline [aria-pressed=true],.pipeline button:hover {color:var(--green)}
+.pipeline [aria-pressed=true] svg {stroke:#82eab2;fill:#15332b;filter:drop-shadow(0 0 14px #43ffa22b)}
+.pipeline .ink {stroke:#a6ffcc;stroke-width:3}
+.pipeline button:last-child .ink {fill:#087447;stroke-width:1.5}
+.frames article {display:grid;grid-template-columns:1fr 1fr;align-items:center;gap:6%;padding:32px 4%;min-height:236px}
+.frames p {font-size:15px}
+.example {background:#101017;padding:18px;border-left:2px solid #74dfa5;font-size:14px;overflow-wrap:anywhere}
+.example small,.example code {display:block}
+.example small {margin-bottom:12px}
+.example code {margin-top:6px}
+.example svg {width:100%;height:52px;stroke:var(--green);stroke-width:2;fill:none}
+.segments {height:10px;margin:16px 0;background:linear-gradient(90deg,#74dfa5 80%,#8bc9ef 80% 90%,#c5a4f9 90%)}
+@media(prefers-reduced-motion:no-preference){
+  .pipeline svg {transition:stroke .35s,fill .35s,filter .35s}
+  .pipeline button[aria-pressed=true]:after {background:linear-gradient(90deg,#414655 30%,#a6ffcc 50%,#414655 70%) 100%/250% 100%;animation:transfer 2s linear infinite}
+  .pipeline [aria-pressed=true] svg>* {animation:assemble .6s ease-out both}
+  .pipeline [aria-pressed=true] g>*:last-child {animation:assemble .7s .15s ease-out both}
+  .frames article[aria-hidden=false] {animation:assemble .4s ease-out}
+  .frames article[aria-hidden=false] .example svg path {stroke-dasharray:1;animation:trace 3s ease-out both}
+  .journey.paused *,.journey.paused *::after {animation:none!important}
+  @keyframes transfer {to{background-position:0}}
+  @keyframes assemble {from{opacity:.2;transform:translateY(8px)}}
+  @keyframes trace {from{stroke-dashoffset:1}}
+}
+@media(max-width:760px){
+  .pipeline {grid-template-columns:repeat(2,1fr);padding:12px 0}
+  .pipeline button {font-size:13px}
+  .pipeline svg {max-width:110px;margin-bottom:6px}
+  .pipeline button:nth-child(2)::after {display:none}
+  .frames article {grid-template-columns:1fr;gap:18px;padding:24px 5%}
+  .journey {margin:28px 0 52px}
+}
+/* Reserve the tallest caption so changing steps never moves the page. */
+.frames {display:grid}
+.frames article[aria-hidden] {grid-area:1/1;min-width:0}
+.frames article[aria-hidden=true] {visibility:hidden}
