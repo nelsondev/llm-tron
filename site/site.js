@@ -144,7 +144,7 @@ const examples = [
     evaluate(text) {
       let ticket;
       try { ticket = JSON.parse(text); } catch { return null; }
-      return ['Pass', typeof ticket?.category === 'string' && !!ticket.category.trim(),
+      return ['Pass', ticket?.category === tickets[comparison].category,
         typeof ticket?.priority === 'number'];
     }
   },
@@ -185,7 +185,7 @@ function update(event) {
     el.textContent = el.closest('.node').dataset.state = el.dataset.state = skipped ? 'Skipped' : states[i] ? 'Pass' : 'Fail';
   });
   if (parsed) nodes[1].querySelector('output').textContent = result[0];
-  sample.textContent = response.value === example.samples[1] ? 'Load original answer' : 'Load corrected answer';
+  sample.textContent = response.value === example.samples[1] ? 'Load original answer' : (example.alternate || 'Load corrected answer');
   outputs.slice(2).forEach((el,i) => el.setAttribute('aria-pressed',pending === i+2));
   reason.textContent = pending !== null ? 'Choose a result input to connect. Escape cancels.'
     : !active.length ? 'Connect a check to a result input.'
@@ -236,7 +236,6 @@ document.addEventListener('keydown', event => {
 const observer = new ResizeObserver(draw);
 [board,...nodes].forEach(el => observer.observe(el));
 mobile.onchange = draw;
-loadGraph(0);
 
 // Advance only while the illustrated run is in view.
 const journey = document.querySelector('.journey');
@@ -313,22 +312,63 @@ trials.forEach((button, index) => {
     document.querySelector('.trial-info strong').textContent =
       'Rank ' + rank + ' · Best loss ' + ((180-y)/100).toFixed(2) + ' at step ' + step;
     document.querySelector('.trial-info p').textContent = note;
+    selectedTrial = index;
+    showComparison();
   };
 });
 
-const answerFields = [...document.querySelectorAll('.review h3, .answers code, .review strong, .review p:last-child')];
-const comparisons = [
-  answerFields.map(field => field.textContent),
-  ['“I reset my password but still can’t sign in.”', 'Try requesting a new sign-in link.',
-    '{"category":"billing","priority":2}', 'account access',
-    'The adapter passes both field checks but sends the ticket to the wrong team. Add a category comparison against the reference to catch this mistake.']
+// Each trial has an illustrative output for each held-out validation prompt.
+const tickets = [
+  {
+    prompt: 'Can you resend my invoice?',
+    base: 'Contact billing.',
+    category: 'billing',
+    answers: [['billing','low'], ['billing',3], ['account access',3]]
+  },
+  {
+    prompt: 'I reset my password but still can’t sign in.',
+    base: 'Try requesting a new sign-in link.',
+    category: 'account access',
+    answers: [['account access','high'], ['billing',2], ['account access',2]]
+  }
 ];
+let selectedTrial = 1;
 let comparison = 0;
+function showComparison() {
+  const ticket = tickets[comparison];
+  const [category,priority] = ticket.answers[selectedTrial];
+  const answer = JSON.stringify({category,priority});
+  const trial = 'Trial ' + (selectedTrial + 1);
+  const matches = category === ticket.category;
+  const numeric = typeof priority === 'number';
+  const review = document.querySelector('.review');
+  review.querySelector('h3').textContent = '“' + ticket.prompt + '”';
+  const [base,adapter] = review.querySelectorAll('code');
+  base.textContent = ticket.base;
+  adapter.textContent = answer;
+  review.querySelector('.answers div:last-child small').textContent = trial + ' adapter';
+  review.querySelector('strong').textContent = ticket.category;
+  review.querySelector('p:last-child').textContent = !matches
+    ? 'The JSON looks right, but this ticket would go to the wrong team. Check the category against the reference.'
+    : !numeric ? 'The team is right, but the router needs a number for priority.'
+    : 'The adapter chose the right team and returned a numeric priority. Try another ticket to see whether it holds up.';
+  document.querySelector('#chosen').textContent = trial + ' · Rank ' + trialNotes[selectedTrial][0];
+  examples[0].task = trial + ' · ' + ticket.prompt;
+  examples[0].fields[0] = ['Compare values', 'category = ' + ticket.category];
+  examples[0].samples = [answer, JSON.stringify({
+    category: matches && numeric ? '' : ticket.category,
+    priority: numeric ? priority : 2
+  })];
+  examples[0].alternate = matches && numeric ? 'Try a missing category' : 'Load corrected answer';
+  loadGraph(0);
+}
 document.querySelector('#swap').onclick = () => {
   comparison = 1 - comparison;
+  showComparison();
   document.querySelectorAll('.answers div').forEach((item,i) => reveal(item,i*90));
-  answerFields.forEach((field, i) => { field.textContent = comparisons[comparison][i]; });
 };
+document.querySelector('#inspect').onclick = () => loadGraph(0);
+showComparison();
 
 const entrance = new IntersectionObserver((entries, observer) => {
   for (const entry of entries) {

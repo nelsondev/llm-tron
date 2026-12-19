@@ -282,3 +282,12 @@ footer.wrap {padding-block:36px}
   .columns svg {transition:transform .3s}
   .columns>div:hover svg {transform:translateY(-4px)}
 }
+
+.shortcut {display:inline-block;margin:18px 0 0 14px;font-size:14px}
+#workflow .journey {margin-bottom:0}
+#comparison .more,#validator .more {margin-top:36px}
+#library {background:#121018}
+#chosen {display:block;margin-bottom:18px}
+#docs .more {margin:0 0 32px}
+#docs h2 {margin-bottom:20px}
+@media(max-width:540px){.shortcut {margin-left:0;display:block}}
