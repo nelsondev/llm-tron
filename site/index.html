@@ -78,21 +78,20 @@ SOFTWARE.
 <details><summary>Connecting from another machine?</summary>
 <p>After local setup, recreate the app container with the same data volume and a reachable binding such as <code>-p 192.168.1.10:8765:8765</code>. Substitute your host’s LAN IP in both commands. Use HTTP only on trusted networks. See the <a href="https://github.com/nelsondev/llm-tron/blob/main/docs/README.md">HTTPS guide ↗</a>.</p></details>
 </div></section>
-<nav class="route" aria-label="Sample project progress" hidden>
-  <div class="route-map">
-    <a href="#architecture"><i></i>Worker</a>
-    <a href="#workflow"><i></i>Dataset</a>
-    <a href="#studies"><i></i>Train</a>
-    <a href="#comparison"><i></i>Compare</a>
-    <a href="#validator"><i></i>Validate</a>
-    <a href="#library"><i></i>Export</a>
-    <div class="circuit" aria-hidden="true">
-      <svg viewBox="0 0 1000 32" preserveAspectRatio="none">
-        <path id="route-path" d="M0 16H630 C656 16 651 3 680 3 H720 C749 3 744 16 770 16 H1000 M630 16 C656 16 651 29 680 29 H720 C749 29 744 16 770 16"/>
-        <use href="#route-path"/>
-      </svg>
-    </div>
-  </div>
+<div class="story">
+<nav class="route" aria-label="Project stages" hidden>
+  <svg class="strand" aria-hidden="true">
+    <defs><path id="trail"/><clipPath id="progress"><rect width="100%"/></clipPath></defs>
+    <use href="#trail"/>
+    <use class="lit" href="#trail" clip-path="url(#progress)"/>
+  </svg>
+  <a href="#architecture" aria-label="GPU worker"><svg viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3M9 9h6v6H9z"/></svg></a>
+  <a href="#workflow" aria-label="Dataset"><svg viewBox="0 0 24 24"><path d="m2 7 10-5 10 5-10 5zM2 12l10 5 10-5M2 17l10 5 10-5"/></svg></a>
+  <a href="#studies" aria-label="Training"><svg viewBox="0 0 24 24"><path d="M2 12h5l3-9 4 18 3-9h5"/></svg></a>
+  <a href="#comparison" aria-label="Compare outputs"><svg viewBox="0 0 24 24"><path d="M3 7h17l-4-4M21 17H4l4 4"/></svg></a>
+  <a href="#validator" aria-label="Visual validator"><svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="3"/><circle cx="19" cy="5" r="3"/><circle cx="19" cy="19" r="3"/><path d="M8 12c6 0 3-7 8-7M8 12c6 0 3 7 8 7"/></svg></a>
+  <a href="#library" aria-label="Export adapter"><svg viewBox="0 0 24 24"><path d="M12 2v14m-6-6 6 6 6-6M3 16v5h18v-5"/></svg></a>
+  <i></i><i></i>
 </nav>
 <div class="wrap split network" id="architecture"><div><h3>The worker connects to the web app</h3>
 <p>Keep projects and results on your app host. Pair a GPU machine with a short code and it polls for jobs, runs one at a time and uploads results. The worker needs a route to the app and no inbound port.</p></div>
@@ -239,6 +238,7 @@ SOFTWARE.
     <h3>Merged model ZIP</h3><p>For supported LoRA runs, the worker combines the adapter with its base weights. Extract the archive and load the folder with Hugging Face Transformers.</p>
   </div>
 </div></section>
+</div>
 <section id="docs"><div class="wrap"><small>Documentation</small><h2>Start your own project</h2>
 <a class="more" href="#quick-start">Back to Docker setup ↑</a>
 <a class="guide" href="https://github.com/nelsondev/llm-tron/blob/main/docs/README.md"><strong>Deployment</strong><span>Networking, HTTPS and backups</span>↗</a>

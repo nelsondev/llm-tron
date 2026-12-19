@@ -381,46 +381,71 @@ const entrance = new IntersectionObserver((entries, observer) => {
 document.querySelectorAll('.hero > div, section h2, .columns > div, .board, .network, .study, .review, .exports, .guide')
   .forEach(item => entrance.observe(item));
 
-// Map the scroll position to the same six stops at every viewport width.
+// Cubics with evenly spaced vertical controls let the light follow scroll Y exactly.
 const route = document.querySelector('.route');
-const circuit = route.querySelector('.circuit');
 const stops = [...route.querySelectorAll('a')];
-const sections = stops.map(link => document.querySelector(link.hash));
+const titles = stops.map(link => document.querySelector(link.hash).querySelector('h2,h3'));
+const lights = route.querySelectorAll('i');
+const trail = route.querySelector('#trail');
 route.hidden = false;
-let currentStop = -1;
+let anchors = [];
 let scheduled = false;
+
+function layoutRoute() {
+  const rect = route.getBoundingClientRect();
+  const center = rect.width * .44;
+  const spread = rect.width * .24;
+  anchors = titles.map((title,i) => {
+    const box = title.getBoundingClientRect();
+    const y = box.top + box.height/2 - rect.top;
+    stops[i].style.left = center + 'px';
+    stops[i].style.top = y + 'px';
+    return y;
+  });
+  let path = 'M' + center + ' ' + anchors[0];
+  for (let i=1; i<anchors.length; i++) {
+    const start = anchors[i-1], end = anchors[i];
+    if (i !== 4) {
+      path += ' V' + end;
+      continue;
+    }
+    const h = (end-start)/6;
+    for (const side of [-1,1]) {
+      const x = center + side*spread;
+      path += ' M' + [center,start] + ' C' + [center,start+h,x,start+2*h,x,start+3*h]
+        + ' C' + [x,end-2*h,center,end-h,center,end];
+    }
+  }
+  trail.setAttribute('d',path);
+  trackRoute();
+}
 
 function trackRoute() {
   scheduled = false;
-  const focusLine = Math.min(innerHeight * 0.32, 270);
-  const offsets = sections.map(section => section.getBoundingClientRect().top - focusLine);
-  const index = Math.max(0, offsets.findLastIndex(offset => offset <= 0));
-  const next = offsets[index + 1];
-  const fraction = next === undefined || reduced.matches ? 0 :
-    Math.max(0, -offsets[index] / (next - offsets[index]));
-  const distance = 100 * (index + fraction) / (stops.length - 1);
-  circuit.style.setProperty('--distance', distance + '%');
-  // Mirror the SVG's two branches between Compare and Validate.
-  const ramp = Math.max(0, Math.min(1, (7 - Math.abs(distance - 70)) / 5));
-  const fork = 13 * ramp * ramp * (3 - 2 * ramp);
-  circuit.style.setProperty('--fork', fork + 'px');
-  circuit.classList.toggle('fork', fork > 0);
-  if (index === currentStop) return;
-  currentStop = index;
-  stops.forEach((link, i) => {
-    link.classList.toggle('passed', i < index);
-    if (i === index) link.setAttribute('aria-current', 'step');
-    else link.removeAttribute('aria-current');
+  const y = Math.min(anchors.at(-1), Math.max(anchors[0],
+    innerHeight * .42 - route.getBoundingClientRect().top));
+  const index = anchors.findLastIndex(anchor => anchor <= y);
+  route.querySelector('#progress rect').setAttribute('height', reduced.matches ? anchors[index] : y);
+  const t = 1 - Math.abs(2 * (y - anchors[3]) / (anchors[4] - anchors[3]) - 1);
+  const fork = t > 0 ? t*t*(3-2*t) : 0;
+  lights.forEach((light,i) => {
+    light.hidden = reduced.matches || (i === 1 && !fork);
+    const x = 44 + (i ? -24 : 24)*fork;
+    light.style.left = x + '%';
+    light.style.transform = 'translateY(' + y + 'px)';
+  });
+  stops.forEach((stop,i) => {
+    stop.classList.toggle('passed',i<index);
+    if (i === index) stop.setAttribute('aria-current','step');
+    else stop.removeAttribute('aria-current');
   });
 }
-
-function scheduleRoute() {
-  if (scheduled) return;
+window.addEventListener('scroll', () => {
+  if (!scheduled) requestAnimationFrame(trackRoute);
   scheduled = true;
-  requestAnimationFrame(trackRoute);
-}
-window.addEventListener('scroll', scheduleRoute, {passive:true});
-window.addEventListener('resize', scheduleRoute);
-reduced.addEventListener('change', scheduleRoute);
-new ResizeObserver(scheduleRoute).observe(document.querySelector('main'));
-trackRoute();
+}, {passive:true});
+reduced.addEventListener('change',trackRoute);
+const routeResize = new ResizeObserver(layoutRoute);
+stops.forEach(link => routeResize.observe(document.querySelector(link.hash)));
+routeResize.observe(route);
+layoutRoute();

@@ -292,64 +292,59 @@ footer.wrap {padding-block:36px}
 #docs h2 {margin-bottom:20px}
 @media(max-width:540px){.shortcut {margin-left:0;display:block}}
 
-/* The route stays in reach while the example moves through the workspace. */
-:root {--route-height:88px}
-html {scroll-padding-top:var(--route-height)}
+/* A page-length circuit, anchored to the actual section titles. */
+.story {
+  --width:min(94vw,1380px);
+  --rail:clamp(94px,12vw,174px);
+  --edge:calc((100% - var(--width))/2);
+  position:relative;isolation:isolate;
+}
+.story .wrap {
+  width:calc(var(--width) - var(--rail));
+  margin-inline:calc(var(--edge) + var(--rail)) var(--edge);
+}
 .route {
-  position:sticky;top:0;z-index:10;display:block;
-  padding:8px 0;margin:20px auto 32px;pointer-events:none;
+  display:block;position:absolute;z-index:2;inset:0 auto 0 var(--edge);
+  width:var(--rail);pointer-events:none;
 }
-.route-map {
-  width:min(830px,96%);margin:auto;position:relative;display:grid;
-  grid-template-columns:repeat(6,minmax(0,1fr));isolation:isolate;
-  background:#191920f2;border:1px solid #ffffff24;border-radius:38px;
-  box-shadow:0 10px 32px #0003,inset 0 1px #ffffff08;
-  pointer-events:auto;
-}
-@supports(backdrop-filter:blur(16px)){
-  .route-map {background:#191920d9;backdrop-filter:blur(22px) saturate(140%)}
-}
+.strand {width:100%;height:100%;fill:none;stroke:#393b49;stroke-width:2;display:block}
+.lit {stroke:#79edb0}
+.route a,.route i {position:absolute;translate:-50% -50%;border-radius:50%}
 .route a {
-  display:grid;justify-items:center;align-content:center;gap:7px;
-  height:70px;color:#b5b1c2;font:550 13px/16px system-ui;
-  border-radius:32px;
+  display:grid;place-items:center;width:54px;aspect-ratio:1;pointer-events:auto;
+  border:1px solid #51505e;background:#1b1924;color:#aaa7bb;
+  box-shadow:0 0 0 7px #121018, inset 0 2px 5px #ffffff0d;
+}
+.route a svg {width:46%;height:46%;fill:none;stroke:currentColor;stroke-width:1.65;stroke-linejoin:round;stroke-linecap:round}
+.route a.passed {color:#92ecb9;border-color:#408364}
+.route a[aria-current],.route a:hover,.route a:focus-visible {
+  color:#cdffe3;border-color:#92ffbf;background:radial-gradient(at top,#307458,#10261f);
+  box-shadow:0 0 0 6px #193028,0 0 44px #60ff9e36,inset 0 1px 8px #baffdd36;
 }
 .route i {
-  display:block;width:12px;height:12px;border-radius:50%;
-  background:#262630;border:2px solid #777485;box-shadow:0 0 0 4px #1b1a23;
-}
-.route a.passed i {background:#65d8a0;border-color:#65d8a0}
-.route a[aria-current],.route a:hover {text-decoration:none;color:var(--green)}
-.route a[aria-current] i,.route a:hover i {
-  background:#ecfff5;border-color:#89ffbe;
-  box-shadow:0 0 0 5px #23503d,0 0 20px #54ffad99;
-}
-.circuit {position:absolute;inset:7px calc(100% / 12) auto;height:32px;z-index:-1}
-.circuit svg {display:block;width:100%;height:100%;fill:none;stroke:#4b4a59;stroke-width:1.6}
-.circuit path {vector-effect:non-scaling-stroke}
-.circuit use {stroke:#75edaf;clip-path:inset(0 calc(100% - var(--distance,0%)) 0 0)}
-.circuit:after,.circuit:before {
-  content:"";position:absolute;left:var(--distance,0%);top:50%;
-  width:6px;height:6px;transform:translate(-50%,-50%);border-radius:50%;
-  background:white;box-shadow:0 0 6px 2px #74ffb4;
-}
-.circuit:after {margin-top:var(--fork)}
-.circuit:before {margin-top:calc(-1 * var(--fork))}
-.circuit:not(.fork):before {display:none}
-@media(max-width:600px){
-  .circuit svg {transform:scaleY(.62)}
-  .circuit:after {margin-top:calc(var(--fork) * .62)}
-  .circuit:before {margin-top:calc(var(--fork) * -.62)}
+  width:8px;height:8px;background:white;box-shadow:0 0 6px 2px #76ffb8,0 0 24px 6px #30ed99a6;
+  top:0;left:0;will-change:transform;z-index:-1;
 }
 @media(prefers-reduced-motion:no-preference){
-  .route i {transition:background .3s,box-shadow .35s,transform .35s,border-color .3s}
-  .route a[aria-current] i {transform:scale(1.2)}
-  .route a:hover i {transform:scale(1.35)}
+  .route a {transition:color .35s,scale .45s,border-color .35s,box-shadow .45s}
+  .route a[aria-current] {scale:1.12}
 }
-@media(max-width:600px){
-  :root {--route-height:74px}
-  .route {margin:0 auto 18px}
-  .route a {height:56px;font-size:clamp(9px,2.7vw,12px);letter-spacing:-.025em;gap:4px}
-  .route i {height:10px;width:10px}
-  .circuit {top:2px;height:32px}
+@media(max-width:960px){
+  .story {--width:min(96vw,760px);--rail:72px}
+  .story .wrap {max-width:none}
+  .story .split {grid-template-columns:1fr;gap:30px}
+  .route a {width:42px}
+}
+@media(max-width:650px){
+  .story {--width:96vw;--rail:38px}
+  .route a {width:26px;box-shadow:0 0 0 3px #121018}
+  .route a svg {width:15px;height:15px}
+  .route i {width:5px;height:5px}
+  .network {padding:18px 12px}
+  .story .split>* {min-width:0}
+  .pipeline button {font-size:12px}
+  .pipeline span {font-size:10px}
+  .node {padding:8px}
+  .node strong {margin:-8px -8px 8px}
+  .node select {padding:4px}
 }
