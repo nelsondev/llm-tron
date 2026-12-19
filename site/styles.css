@@ -209,3 +209,40 @@ footer.wrap {padding-block:36px}
 .frames {display:grid}
 .frames article[aria-hidden] {grid-area:1/1;min-width:0}
 .frames article[aria-hidden=true] {visibility:hidden}
+
+#studies,#library {background:#16151d}
+#comparison .wrap>p {max-width:72ch}
+.more {display:inline-block;margin-top:24px;font-weight:600}
+.trial-buttons {display:flex;gap:6px;margin:24px 0}
+.trial-buttons button {flex:1;justify-content:center;border:1px solid var(--line);color:#c5bfd2}
+.trial-buttons [aria-pressed=true] {color:var(--green);background:#20392e;border-color:#74dfa5}
+.study svg {display:block;width:100%;height:auto}
+.curves path {stroke:#676678}
+.curves .active {stroke:var(--green);stroke-width:3}
+.trial-info {border-top:1px solid var(--line);padding-top:18px;min-height:124px}
+.trial-info strong,.review strong {color:var(--green)}
+.review {margin-top:36px;padding:clamp(18px,4vw,48px)}
+.review .row,.study .row,header nav {flex-wrap:wrap}
+.review h3 {margin:20px 0 30px;font-size:clamp(20px,2vw,28px)}
+.answers {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px;margin-bottom:26px}
+.answers div {background:#100f17;padding:24px;border-top:2px solid #777388}
+.answers div+div {border-color:var(--green)}
+.answers code {display:block;margin-top:16px;font:14px/1.65 var(--mono)}
+.exports h3 {border-top:1px solid var(--line);padding-top:28px;color:var(--green)}
+.exports p+h3 {margin-top:32px}
+@media(max-width:680px){
+  .answers {grid-template-columns:1fr}
+  .answers div {padding:16px}
+  header nav a {font-size:12px}
+}
+
+.connection {display:grid;grid-template-columns:1fr 1.25fr 1fr;align-items:center;text-align:center;font:600 clamp(12px,1.2vw,15px) system-ui}
+.connection svg {display:block;width:60px;height:60px;padding:12px;margin:0 auto 12px;background:#152b23;border:1px solid #45765f;stroke-width:1.4}
+.link-line {position:relative;height:2px;margin:0 5px 32px;background:#51856d}
+.link-line span {position:absolute;bottom:10px;left:50%;transform:translateX(-50%);font:600 12px var(--mono);letter-spacing:.1em;color:#a6ffcc}
+.link-line:before {content:"";position:absolute;left:0;top:-4px;width:9px;height:9px;border-left:2px solid var(--green);border-bottom:2px solid var(--green);transform:rotate(45deg)}
+.link-line i {position:absolute;top:-2px;right:0;width:6px;height:6px;background:var(--green);box-shadow:0 0 10px #74dfa5}
+@media(prefers-reduced-motion:no-preference){
+  .link-line i {animation:outbound 3s ease-in-out infinite}
+  @keyframes outbound {0%,100%{opacity:0}15%,75%{opacity:1}90%,100%{right:94%}}
+}

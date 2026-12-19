@@ -244,3 +244,42 @@ new IntersectionObserver(([entry]) => {
   visible = entry.intersectionRatio >= 0.45;
   syncPlayback();
 }, { threshold: 0.45 }).observe(journey);
+
+// Illustrative checkpoint data. The chart uses 100 steps per horizontal interval.
+const trials = [...document.querySelectorAll('.trial-buttons button')];
+const curves = document.querySelectorAll('.curves path');
+const marker = document.querySelector('.study circle');
+const trialNotes = [
+  [8, 'Loss is still falling at the end of the run. A longer budget could be worth testing.'],
+  [16, 'Lowest loss in this study. Check the answers before choosing the adapter.'],
+  [32, 'Loss rose after step 300. Training longer did not improve this trial.']
+];
+trials.forEach((button, index) => {
+  button.onclick = () => {
+    trials.forEach((item, i) => {
+      item.setAttribute('aria-pressed', i === index);
+      curves[i].classList.toggle('active', i === index);
+    });
+    const [x,y] = [[380,90],[312,132],[244,120]][index];
+    marker.setAttribute('cx', x);
+    marker.setAttribute('cy', y);
+    const [rank,note] = trialNotes[index];
+    const step = [500, 400, 300][index];
+    document.querySelector('.trial-info strong').textContent =
+      'Rank ' + rank + ' · Best loss ' + ((180-y)/100).toFixed(2) + ' at step ' + step;
+    document.querySelector('.trial-info p').textContent = note;
+  };
+});
+
+const answerFields = [...document.querySelectorAll('.review h3, .answers code, .review strong, .review p:last-child')];
+const comparisons = [
+  answerFields.map(field => field.textContent),
+  ['“I reset my password but still can’t sign in.”', 'Try requesting a new sign-in link.',
+    '{"category":"billing","priority":2}', 'account access',
+    'The adapter passes both field checks but sends the ticket to the wrong team. Add a category comparison against the reference to catch this mistake.']
+];
+let comparison = 0;
+document.querySelector('#swap').onclick = () => {
+  comparison = 1 - comparison;
+  answerFields.forEach((field, i) => { field.textContent = comparisons[comparison][i]; });
+};

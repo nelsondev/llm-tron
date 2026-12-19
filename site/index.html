@@ -35,7 +35,7 @@ SOFTWARE.
 <body id="top">
 <a class="skip" href="#main">Skip to content</a>
 <header><div class="wrap row"><a class="brand" href="#top"><i><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m21 7.5-2.25-1.313M21 7.5v2.25m0-2.25-2.25 1.313M3 7.5l2.25-1.313M3 7.5l2.25 1.313M3 7.5v2.25m9 3 2.25-1.313M12 12.75l-2.25-1.313M12 12.75V15m0 6.75 2.25-1.313M12 21.75V19.5m0 2.25-2.25-1.313m0-16.875L12 2.25l2.25 1.313M21 14.25v2.25l-2.25 1.313m-13.5 0L3 16.5v-2.25"/></svg></i><span>llmtron<b>.</b><small>Model workspace</small></span></a>
-<nav><a href="#quick-start">Install</a><a href="#validator">Validator</a><a href="#workflow">Workflow</a><a href="#docs">Docs</a></nav>
+<nav><a href="#quick-start">Install</a><a href="#validator">Validator</a><a href="#workflow">Workflow</a><a href="#studies">Auto train</a><a href="#docs">Docs</a></nav>
 <a class="button" href="https://github.com/nelsondev/llm-tron">GitHub ↗</a></div></header>
 <main id="main">
 <section class="wrap split hero" id="quick-start">
@@ -157,7 +157,69 @@ SOFTWARE.
 </div>
 <div class="split network" id="architecture"><div><h3>The worker connects to the web app</h3>
 <p>Keep projects and results on your app host. Pair a GPU machine with a short code and it polls for jobs, runs one at a time and uploads results. The worker needs a route to the app and no inbound port.</p></div>
-<div class="row"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 17.25v1.007a3 3 0 0 1-.879 2.122L7.5 21h9l-.621-.621A3 3 0 0 1 15 18.257V17.25m6-12V15a2.25 2.25 0 0 1-2.25 2.25H5.25A2.25 2.25 0 0 1 3 15V5.25m18 0A2.25 2.25 0 0 0 18.75 3H5.25A2.25 2.25 0 0 0 3 5.25m18 0V12a2.25 2.25 0 0 1-2.25 2.25H5.25A2.25 2.25 0 0 1 3 12V5.25"/></svg> Web app <b>← HTTPS</b> GPU worker <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8.25 3v1.5M4.5 8.25H3m18 0h-1.5M4.5 12H3m18 0h-1.5m-15 3.75H3m18 0h-1.5M8.25 19.5V21M12 3v1.5m0 15V21m3.75-18v1.5m0 15V21m-9-1.5h10.5a2.25 2.25 0 0 0 2.25-2.25V6.75a2.25 2.25 0 0 0-2.25-2.25H6.75A2.25 2.25 0 0 0 4.5 6.75v10.5a2.25 2.25 0 0 0 2.25 2.25Zm.75-12h9v9h-9v-9Z"/></svg></div></div></section>
+<div class="connection" role="img" aria-label="The GPU worker initiates an HTTPS connection to the web app">
+  <div><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 17.25v1.007a3 3 0 0 1-.879 2.122L7.5 21h9l-.621-.621A3 3 0 0 1 15 18.257V17.25m6-12V15a2.25 2.25 0 0 1-2.25 2.25H5.25A2.25 2.25 0 0 1 3 15V5.25m18 0A2.25 2.25 0 0 0 18.75 3H5.25A2.25 2.25 0 0 0 3 5.25m18 0V12a2.25 2.25 0 0 1-2.25 2.25H5.25A2.25 2.25 0 0 1 3 12V5.25"/></svg>Web app</div>
+  <div class="link-line"><span>HTTPS</span><i></i></div>
+  <div><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8.25 3v1.5M4.5 8.25H3m18 0h-1.5M4.5 12H3m18 0h-1.5m-15 3.75H3m18 0h-1.5M8.25 19.5V21M12 3v1.5m0 15V21m3.75-18v1.5m0 15V21m-9-1.5h10.5a2.25 2.25 0 0 0 2.25-2.25V6.75a2.25 2.25 0 0 0-2.25-2.25H6.75A2.25 2.25 0 0 0 4.5 6.75v10.5a2.25 2.25 0 0 0 2.25 2.25Zm.75-12h9v9h-9v-9Z"/></svg>GPU worker</div>
+</div></div></section>
+<section id="studies"><div class="wrap split">
+  <div>
+    <small>Auto train · Study insights</small>
+    <h2>Which settings are <b>worth keeping?</b></h2>
+    <p>Choose a training budget and a range of learning rates, LoRA ranks or dropout values. Auto train tries one configuration at a time and uses earlier results to suggest the next one.</p>
+    <p>Compare learning curves to see where each run improved or started getting worse. You can also run your validator at checkpoints to see whether the model is following your rules. Those checks are diagnostic. Validation loss still guides checkpoint selection.</p>
+    <a class="more" href="#comparison">Compare the answers ↓</a>
+  </div>
+  <div class="panel study">
+    <div class="row"><h3>Validation loss</h3><small>Illustrative study</small></div>
+    <div class="trial-buttons" role="group" aria-label="Highlight a training trial">
+      <button aria-pressed="false">Trial 1</button><button aria-pressed="true">Trial 2</button><button aria-pressed="false">Trial 3</button>
+    </div>
+    <svg viewBox="0 0 400 190" role="img" aria-label="Validation loss over 500 steps. Trial 2 reaches the lowest loss at step 400.">
+      <path stroke="#393945" d="M40 20H380M40 80H380M40 140H380"/>
+      <g fill="#bcb7c8" font-size="12"><text x="4" y="24">1.6</text><text x="4" y="84">1.0</text><text x="4" y="144">0.4</text>
+      <text x="36" y="170">0</text><text x="180" y="170">Steps</text><text x="356" y="170">500</text></g>
+      <g class="curves" fill="none" stroke-width="2.5" stroke-linejoin="round">
+        <path d="M40 20 108 50 176 68 244 80 312 86 380 90"/>
+        <path class="active" d="M40 20 108 69 176 99 244 119 312 132 380 128"/>
+        <path d="M40 20 108 82 176 111 244 120 312 102 380 83"/>
+      </g>
+      <circle cx="312" cy="132" r="5" fill="#a6ffcc"/>
+    </svg>
+    <div class="trial-info" role="status">
+      <strong>Rank 16 · Best loss 0.48 at step 400</strong>
+      <p>Lowest loss in this study. Check the answers before choosing the adapter.</p>
+    </div>
+  </div>
+</div></section>
+<section id="comparison"><div class="wrap">
+  <small>Paired evaluation</small>
+  <h2>Same prompt. <b>What changed?</b></h2>
+  <p>LLM-Tron runs the adapter and its pinned base model on the same validation examples. Read both answers alongside the reference and inspect the checks behind each result.</p>
+  <div class="review panel">
+    <div class="row"><small>Sample evaluation · Ticket routing</small><button id="swap">Next example →</button></div>
+    <div aria-live="polite">
+      <h3>“I was charged twice for the same order.”</h3>
+      <div class="answers">
+        <div><small>Base model</small><code>Please contact the billing team.</code></div>
+        <div><small>With adapter</small><code>{"category":"billing","priority":2}</code></div>
+      </div>
+      <p>Reference category · <strong>billing</strong></p>
+      <p>The base model recognizes the issue. The adapter also returns the fields the ticket router expects.</p>
+    </div>
+  </div>
+</div></section>
+<section id="library"><div class="wrap split">
+  <div><small>Models &amp; adapters</small>
+    <h2>Try a new prompt.<br><b>Take the model with you.</b></h2>
+    <p>Open a finished adapter in project chat and try a request you haven’t seen before. Turn on your project validator to check the reply as you work.</p>
+    <p>When you’re ready to use the result elsewhere, choose a download from the same model library.</p>
+  </div>
+  <div class="exports">
+    <h3>Adapter ZIP</h3><p>Keep the download small. Load the adapter with the exact base revision recorded in its manifest.</p>
+    <h3>Merged model ZIP</h3><p>For supported LoRA runs, the worker combines the adapter with its base weights. Extract the archive and load the folder with Hugging Face Transformers.</p>
+  </div>
+</div></section>
 <section id="docs"><div class="wrap"><small>Documentation</small><h2>Set up your workspace</h2>
 <a class="guide" href="https://github.com/nelsondev/llm-tron/blob/main/docs/README.md"><strong>Deployment</strong><span>Networking, HTTPS and backups</span>↗</a>
 <a class="guide" href="https://github.com/nelsondev/llm-tron/blob/main/docs/WORKER.md"><strong>GPU worker</strong><span>NVIDIA setup and pairing</span>↗</a>
