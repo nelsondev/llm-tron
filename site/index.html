@@ -78,6 +78,22 @@ SOFTWARE.
 <details><summary>Connecting from another machine?</summary>
 <p>After local setup, recreate the app container with the same data volume and a reachable binding such as <code>-p 192.168.1.10:8765:8765</code>. Substitute your host’s LAN IP in both commands. Use HTTP only on trusted networks. See the <a href="https://github.com/nelsondev/llm-tron/blob/main/docs/README.md">HTTPS guide ↗</a>.</p></details>
 </div></section>
+<nav class="route" aria-label="Sample project progress" hidden>
+  <div class="route-map">
+    <a href="#architecture"><i></i>Worker</a>
+    <a href="#workflow"><i></i>Dataset</a>
+    <a href="#studies"><i></i>Train</a>
+    <a href="#comparison"><i></i>Compare</a>
+    <a href="#validator"><i></i>Validate</a>
+    <a href="#library"><i></i>Export</a>
+    <div class="circuit" aria-hidden="true">
+      <svg viewBox="0 0 1000 32" preserveAspectRatio="none">
+        <path id="route-path" d="M0 16H630 C656 16 651 3 680 3 H720 C749 3 744 16 770 16 H1000 M630 16 C656 16 651 29 680 29 H720 C749 29 744 16 770 16"/>
+        <use href="#route-path"/>
+      </svg>
+    </div>
+  </div>
+</nav>
 <div class="wrap split network" id="architecture"><div><h3>The worker connects to the web app</h3>
 <p>Keep projects and results on your app host. Pair a GPU machine with a short code and it polls for jobs, runs one at a time and uploads results. The worker needs a route to the app and no inbound port.</p></div>
 <div class="connection" role="img" aria-label="The GPU worker initiates an HTTPS connection to the web app">

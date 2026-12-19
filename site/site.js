@@ -380,3 +380,47 @@ const entrance = new IntersectionObserver((entries, observer) => {
 }, {threshold: 0.18});
 document.querySelectorAll('.hero > div, section h2, .columns > div, .board, .network, .study, .review, .exports, .guide')
   .forEach(item => entrance.observe(item));
+
+// Map the scroll position to the same six stops at every viewport width.
+const route = document.querySelector('.route');
+const circuit = route.querySelector('.circuit');
+const stops = [...route.querySelectorAll('a')];
+const sections = stops.map(link => document.querySelector(link.hash));
+route.hidden = false;
+let currentStop = -1;
+let scheduled = false;
+
+function trackRoute() {
+  scheduled = false;
+  const focusLine = Math.min(innerHeight * 0.32, 270);
+  const offsets = sections.map(section => section.getBoundingClientRect().top - focusLine);
+  const index = Math.max(0, offsets.findLastIndex(offset => offset <= 0));
+  const next = offsets[index + 1];
+  const fraction = next === undefined || reduced.matches ? 0 :
+    Math.max(0, -offsets[index] / (next - offsets[index]));
+  const distance = 100 * (index + fraction) / (stops.length - 1);
+  circuit.style.setProperty('--distance', distance + '%');
+  // Mirror the SVG's two branches between Compare and Validate.
+  const ramp = Math.max(0, Math.min(1, (7 - Math.abs(distance - 70)) / 5));
+  const fork = 13 * ramp * ramp * (3 - 2 * ramp);
+  circuit.style.setProperty('--fork', fork + 'px');
+  circuit.classList.toggle('fork', fork > 0);
+  if (index === currentStop) return;
+  currentStop = index;
+  stops.forEach((link, i) => {
+    link.classList.toggle('passed', i < index);
+    if (i === index) link.setAttribute('aria-current', 'step');
+    else link.removeAttribute('aria-current');
+  });
+}
+
+function scheduleRoute() {
+  if (scheduled) return;
+  scheduled = true;
+  requestAnimationFrame(trackRoute);
+}
+window.addEventListener('scroll', scheduleRoute, {passive:true});
+window.addEventListener('resize', scheduleRoute);
+reduced.addEventListener('change', scheduleRoute);
+new ResizeObserver(scheduleRoute).observe(document.querySelector('main'));
+trackRoute();
