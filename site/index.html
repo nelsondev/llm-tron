@@ -40,9 +40,9 @@ SOFTWARE.
 <main id="main">
 <section class="wrap split hero" id="quick-start">
 <div><small>Open source · Self-hosted</small>
-<h1>Fine-tune a model.<br><b>See what changed.</b></h1>
-<p>Train a LoRA adapter on your examples, then compare its answers with the base model on the same prompts. Build visual checks for the details your users count on.</p>
-<a class="primary button" href="#validator">Explore the node editor ↓</a>
+<h1>Your workspace here.<br><b>Your GPU anywhere.</b></h1>
+<p>Run the web app on your laptop and fine-tune models on a separate GPU worker across the room or in the cloud. Compare answers before and after training with a visual program you build yourself.</p>
+<a class="primary button" href="#validator">Try three validator graphs ↓</a>
 </div>
 <div class="panel install">
 <div class="row"><h2><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m6.75 7.5 3 2.25-3 2.25m4.5 0h3m-9 8.25h13.5A2.25 2.25 0 0 0 21 18V6a2.25 2.25 0 0 0-2.25-2.25H5.25A2.25 2.25 0 0 0 3 6v12a2.25 2.25 0 0 0 2.25 2.25Z"/></svg> Install with Docker</h2><small>v1.0</small></div>
@@ -80,10 +80,15 @@ SOFTWARE.
 </div></section>
 <section id="validator"><div class="wrap">
 <small>Visual programming · Validator</small>
-<h2>Program your own <b>evaluation graph.</b></h2>
-<p>Wire model outputs into checks, route pass and fail paths, and combine results with logic gates. Step through a response node by node to see exactly why it passed.</p>
+<h2>What makes an answer <b>pass?</b></h2>
+<p>In the visual graph editor, you wire nodes together to turn a task into a test. Try these live examples. Edit the model output and follow the result through each branch.</p>
+<div class="examples" role="group" aria-label="Example graphs">
+<button aria-pressed="true">Ticket routing</button>
+<button aria-pressed="false">Push notifications</button>
+<button aria-pressed="false">Product tags</button>
+</div>
 <div class="studio">
-<div class="row"><h3>Ticket classifier <small>Interactive demo</small></h3><button id="reset">Reset graph ↺</button></div>
+<div class="row"><h3><span id="task">Require a category and numeric priority.</span></h3><button id="reset">Reset graph ↺</button></div>
 <div class="board">
 <svg id="wires" aria-hidden="true"></svg>
 <div class="node source"><strong>Model output</strong>
@@ -95,7 +100,7 @@ SOFTWARE.
 <div class="node result"><strong>Validation result</strong>
 <select aria-label="Combine checks"><option>All (AND)</option><option>Any (OR)</option></select><output></output></div>
 </div>
-<div class="row"><span id="reason" role="status"></span><button id="sample">Change sample</button></div>
+<div class="row"><span id="reason" role="status"></span><button id="sample">Try a passing answer</button></div>
 </div>
 <p>Try switching AND to OR. To rewire a check, select its output dot and then a result input. Select a connected input to unplug it.</p>
 <div class="columns">
@@ -108,8 +113,8 @@ SOFTWARE.
 <div><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10.5 6h9.75M10.5 6a1.5 1.5 0 1 1-3 0m3 0a1.5 1.5 0 1 0-3 0M3.75 6H7.5m3 12h9.75m-9.75 0a1.5 1.5 0 0 1-3 0m3 0a1.5 1.5 0 0 0-3 0m-3.75 0H7.5m9-6h3.75m-3.75 0a1.5 1.5 0 0 1-3 0m3 0a1.5 1.5 0 0 0-3 0m-9.75 0h9.75"/></svg><h3>Tune the model</h3><p>Pin a base model revision. Set LoRA parameters yourself or let an automatic study explore a range of settings.</p></div>
 <div><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20.25 8.511c.884.284 1.5 1.128 1.5 2.097v4.286c0 1.136-.847 2.1-1.98 2.193-.34.027-.68.052-1.02.072v3.091l-3-3c-1.354 0-2.694-.055-4.02-.163a2.115 2.115 0 0 1-.825-.242m9.345-8.334a2.126 2.126 0 0 0-.476-.095 48.64 48.64 0 0 0-8.048 0c-1.131.094-1.976 1.057-1.976 2.192v4.286c0 .837.46 1.58 1.155 1.951m9.345-8.334V6.637c0-1.621-1.152-3.026-2.76-3.235A48.455 48.455 0 0 0 11.25 3c-2.115 0-4.198.137-6.24.402-1.608.209-2.76 1.614-2.76 3.235v6.226c0 1.621 1.152 3.026 2.76 3.235.577.075 1.157.14 1.74.194V21l4.155-4.155"/></svg><h3>Review and export</h3><p>Compare outputs side by side, try new prompts in chat and download the adapter or a supported merged model.</p></div>
 </div>
-<div class="split network" id="architecture"><div><h3>Keep your workspace when you switch GPUs</h3>
-<p>Host the app locally and pair a GPU machine on your network or in the cloud. The worker connects outward, so it needs no inbound port. One worker runs one job at a time.</p></div>
+<div class="split network" id="architecture"><div><h3>The worker connects to the web app</h3>
+<p>Keep projects and results on your app host. Pair a GPU machine with a short code and it polls for jobs, runs one at a time and uploads results. The worker needs a route to the app and no inbound port.</p></div>
 <div class="row"><svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 17.25v1.007a3 3 0 0 1-.879 2.122L7.5 21h9l-.621-.621A3 3 0 0 1 15 18.257V17.25m6-12V15a2.25 2.25 0 0 1-2.25 2.25H5.25A2.25 2.25 0 0 1 3 15V5.25m18 0A2.25 2.25 0 0 0 18.75 3H5.25A2.25 2.25 0 0 0 3 5.25m18 0V12a2.25 2.25 0 0 1-2.25 2.25H5.25A2.25 2.25 0 0 1 3 12V5.25"/></svg> Web app <b>← HTTPS</b> GPU worker <svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M8.25 3v1.5M4.5 8.25H3m18 0h-1.5M4.5 12H3m18 0h-1.5m-15 3.75H3m18 0h-1.5M8.25 19.5V21M12 3v1.5m0 15V21m3.75-18v1.5m0 15V21m-9-1.5h10.5a2.25 2.25 0 0 0 2.25-2.25V6.75a2.25 2.25 0 0 0-2.25-2.25H6.75A2.25 2.25 0 0 0 4.5 6.75v10.5a2.25 2.25 0 0 0 2.25 2.25Zm.75-12h9v9h-9v-9Z"/></svg></div></div></section>
 <section id="docs"><div class="wrap"><small>Documentation</small><h2>Set up your workspace</h2>
 <a class="guide" href="https://github.com/nelsondev/llm-tron/blob/main/docs/README.md"><strong>Deployment</strong><span>Networking, HTTPS and backups</span>↗</a>

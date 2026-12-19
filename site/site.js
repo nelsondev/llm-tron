@@ -102,11 +102,48 @@ function draw() {
   links.forEach((id,i) => { if (id !== null) connect(outputs[id],sockets[i]); });
 }
 
+const examples = [
+  {
+    task: 'Require a category and numeric priority.',
+    samples: [response.defaultValue, '{"category":"billing","priority":2}'],
+    transform: 'Parse JSON',
+    fields: [['Nonempty field', 'category'], ['Field type', 'priority · number']],
+    evaluate(text) {
+      let ticket;
+      try { ticket = JSON.parse(text); } catch { return null; }
+      return ['Pass', typeof ticket?.category === 'string' && !!ticket.category.trim(),
+        typeof ticket?.priority === 'number'];
+    }
+  },
+  {
+    task: 'Keep a notification between 12 and 40 characters.',
+    samples: ['Your package is ready for pickup at the front desk.', 'Pick up your package at the front desk.'],
+    transform: 'Text length',
+    fields: [['Compare number', '≥ 12 characters'], ['Compare number', '≤ 40 characters']],
+    evaluate(text) {
+      const length = [...text].length;
+      return [length + ' characters', length >= 12, length <= 40];
+    }
+  },
+  {
+    task: 'Return exactly three comma-separated tags including outdoor.',
+    samples: ['outdoor,hiking,boots,waterproof', 'outdoor,hiking,boots'],
+    transform: 'Split text',
+    fields: [['JavaScript expression', 'value.length === 3'], ['List contains', 'outdoor']],
+    evaluate(text) {
+      const tags = text.split(',');
+      return [tags.length + ' items', tags.length === 3, tags.includes('outdoor')];
+    }
+  }
+];
+const buttons = document.querySelectorAll('.examples button');
+const sample = document.querySelector('#sample');
+let example = examples[0];
+
 function update() {
-  let value;
-  try { value = JSON.parse(response.value); } catch { value = undefined; }
-  const parsed = value !== undefined;
-  const checks = [typeof value?.category === 'string' && !!value.category.trim(), typeof value?.priority === 'number'];
+  const result = example.evaluate(response.value);
+  const parsed = result !== null;
+  const checks = result?.slice(1) ?? [false, false];
   const active = links.filter(id => id !== null).map(id => checks[id-2]);
   const pass = gate.selectedIndex ? active.some(Boolean) : active.every(Boolean);
   const states = [parsed,...checks,pass];
@@ -114,6 +151,8 @@ function update() {
     const skipped = (i && !parsed) || (i === 3 && !active.length);
     el.textContent = el.dataset.state = skipped ? 'Skipped' : states[i] ? 'Pass' : 'Fail';
   });
+  if (parsed) nodes[1].querySelector('output').textContent = result[0];
+  sample.textContent = response.value === example.samples[1] ? 'Load original answer' : 'Load corrected answer';
   outputs.slice(2).forEach((el,i) => el.setAttribute('aria-pressed',pending === i+2));
   reason.textContent = pending !== null ? 'Choose a result input to connect. Escape cancels.'
     : !active.length ? 'Connect a check to a result input.'
@@ -122,21 +161,35 @@ function update() {
   draw();
 }
 response.oninput = gate.onchange = update;
-document.querySelector('#sample').onclick = () => {
-  response.value = response.value === response.defaultValue ? '{"category":"billing","priority":2}' : response.defaultValue;
+sample.onclick = () => {
+  response.value = example.samples[response.value === example.samples[1] ? 0 : 1];
   update();
 };
-document.querySelector('#reset').onclick = () => {
+function loadGraph(index) {
+  example = examples[index];
+  buttons.forEach((button,i) => button.setAttribute('aria-pressed', i === index));
+  document.querySelector('#task').textContent = example.task;
+  nodes[1].querySelector('strong').textContent = example.transform;
+  example.fields.forEach(([name, detail], i) => {
+    const node = nodes[i+2];
+    node.querySelector('strong').textContent = name;
+    node.querySelector('code').textContent = detail;
+    const label = name + ' ' + detail + ' output';
+    outputs[i+2].setAttribute('aria-label', label);
+    outputs[i+2].title = label;
+  });
   links = [2,3];
   pending = null;
-  response.value = response.defaultValue;
+  response.value = example.samples[0];
   gate.selectedIndex = 0;
   update();
-};
+}
+buttons.forEach((button,i) => button.onclick = () => loadGraph(i));
+document.querySelector('#reset').onclick = () => loadGraph(examples.indexOf(example));
 document.addEventListener('keydown', event => {
   if (event.key === 'Escape') { pending = null; update(); }
 });
 const observer = new ResizeObserver(draw);
 [board,...nodes].forEach(el => observer.observe(el));
 mobile.onchange = draw;
-update();
+loadGraph(0);
