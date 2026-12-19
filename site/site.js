@@ -1,3 +1,11 @@
+const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+function reveal(element, delay = 0) {
+  if (reduced.matches) return;
+  element.animate([{ opacity: 0.45, transform: 'translateY(8px)' },
+    { opacity: 1, transform: 'translateY(0)' }],
+    { duration: 400, delay, easing: 'ease-out', fill: 'backwards' });
+}
+
 document.querySelectorAll('[data-copy]').forEach((button) => {
   button.addEventListener('click', async () => {
     const code = document.getElementById(button.dataset.copy);
@@ -24,6 +32,7 @@ function showStep(index) {
     step.hidden = i !== index;
     tabs.children[i].setAttribute('aria-pressed', i === index);
   });
+  reveal(steps[index]);
 }
 steps.forEach((step, index) => {
   const button = document.createElement('button');
@@ -87,19 +96,43 @@ function draw() {
     const rect = el.getBoundingClientRect();
     return [rect.left + rect.width/2 - bounds.left, rect.top + rect.height/2 - bounds.top - board.clientTop];
   }
-  wires.replaceChildren();
-  function connect(from,to) {
+  // Keep paths alive when a resize occurs during a test.
+  let cursor = 0;
+  function connect(from,to,stage,state) {
     const [x,y] = point(from), [a,b] = point(to);
     const mx = (a+x)/2, my = (b+y)/2;
     const controls = vertical ? [x,my,a,my] : [mx,y,mx,b];
-    const path = document.createElementNS(wires.namespaceURI,'path');
-    path.setAttribute('d', 'M'+[x,y]+' C'+[...controls,a,b]);
-    path.setAttribute('stroke','#77d9aa');
-    path.setAttribute('stroke-width','2');
-    wires.append(path);
+    const d = 'M'+[x,y]+' C'+[...controls,a,b];
+    for (const kind of ['wire','spark']) {
+      let path = wires.children[cursor++];
+      if (!path) {
+        path = document.createElementNS(wires.namespaceURI,'path');
+        path.setAttribute('class',kind);
+        path.setAttribute('pathLength','100');
+        wires.append(path);
+      }
+      path.setAttribute('d',d);
+      path.dataset.state = state;
+      path.style.setProperty('--delay', stage * 440 + 'ms');
+    }
   }
-  inputs.forEach((el,i) => connect(outputs[i ? 1 : 0],el));
-  links.forEach((id,i) => { if (id !== null) connect(outputs[id],sockets[i]); });
+  const state = id => nodes[id].querySelector('output').dataset.state;
+  inputs.forEach((el,i) => connect(outputs[i ? 1 : 0],el,i ? 1 : 0,
+    i && state(1) === 'Fail' ? 'Skipped' : 'Input'));
+  links.forEach((id,i) => {
+    if (id !== null) connect(outputs[id],sockets[i],2,state(id));
+  });
+  while (wires.children.length > cursor) wires.lastChild.remove();
+}
+
+let queuedRun;
+function runGraph() {
+  clearTimeout(queuedRun);
+  board.classList.remove('running');
+  if (pending !== null || reduced.matches) return;
+  // Restart all branches on the same clock, including consecutive runs.
+  void board.offsetWidth;
+  board.classList.add('running');
 }
 
 const examples = [
@@ -140,7 +173,7 @@ const buttons = document.querySelectorAll('.examples button');
 const sample = document.querySelector('#sample');
 let example = examples[0];
 
-function update() {
+function update(event) {
   const result = example.evaluate(response.value);
   const parsed = result !== null;
   const checks = result?.slice(1) ?? [false, false];
@@ -149,7 +182,7 @@ function update() {
   const states = [parsed,...checks,pass];
   board.querySelectorAll('output').forEach((el,i) => {
     const skipped = (i && !parsed) || (i === 3 && !active.length);
-    el.textContent = el.dataset.state = skipped ? 'Skipped' : states[i] ? 'Pass' : 'Fail';
+    el.textContent = el.closest('.node').dataset.state = el.dataset.state = skipped ? 'Skipped' : states[i] ? 'Pass' : 'Fail';
   });
   if (parsed) nodes[1].querySelector('output').textContent = result[0];
   sample.textContent = response.value === example.samples[1] ? 'Load original answer' : 'Load corrected answer';
@@ -159,8 +192,19 @@ function update() {
     : !parsed ? 'Invalid JSON. Field checks skipped.'
     : (pass ? 'Pass' : 'Fail') + ' · ' + active.filter(Boolean).length + ' of ' + active.length + ' connected checks passed.';
   draw();
+  if (event?.type === 'input') {
+    board.classList.remove('running');
+    clearTimeout(queuedRun);
+    queuedRun = setTimeout(runGraph, 260);
+  } else runGraph();
 }
-response.oninput = gate.onchange = update;
+response.oninput = update;
+gate.onchange = update;
+document.querySelector('#run-test').onclick = () => {
+  pending = null;
+  update();
+  if (reduced.matches) reason.textContent = 'Test complete · ' + reason.textContent;
+};
 sample.onclick = () => {
   response.value = example.samples[response.value === example.samples[1] ? 0 : 1];
   update();
@@ -199,7 +243,7 @@ const journey = document.querySelector('.journey');
 const stages = journey.querySelectorAll('.pipeline button');
 const frames = journey.querySelectorAll('article');
 const playback = document.querySelector('#playback');
-const reduced = matchMedia('(prefers-reduced-motion: reduce)');
+
 let stage = 0;
 let playing = !reduced.matches;
 let visible = false;
@@ -260,6 +304,7 @@ trials.forEach((button, index) => {
       item.setAttribute('aria-pressed', i === index);
       curves[i].classList.toggle('active', i === index);
     });
+    reveal(document.querySelector('.trial-info'));
     const [x,y] = [[380,90],[312,132],[244,120]][index];
     marker.setAttribute('cx', x);
     marker.setAttribute('cy', y);
@@ -281,5 +326,17 @@ const comparisons = [
 let comparison = 0;
 document.querySelector('#swap').onclick = () => {
   comparison = 1 - comparison;
+  document.querySelectorAll('.answers div').forEach((item,i) => reveal(item,i*90));
   answerFields.forEach((field, i) => { field.textContent = comparisons[comparison][i]; });
 };
+
+const entrance = new IntersectionObserver((entries, observer) => {
+  for (const entry of entries) {
+    if (!entry.isIntersecting) continue;
+    observer.unobserve(entry.target);
+    if (entry.target === board) runGraph();
+    else reveal(entry.target);
+  }
+}, {threshold: 0.18});
+document.querySelectorAll('.hero > div, section h2, .columns > div, .board, .network, .study, .review, .exports, .guide')
+  .forEach(item => entrance.observe(item));

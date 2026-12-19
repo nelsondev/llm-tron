@@ -246,3 +246,39 @@ footer.wrap {padding-block:36px}
   .link-line i {animation:outbound 3s ease-in-out infinite}
   @keyframes outbound {0%,100%{opacity:0}15%,75%{opacity:1}90%,100%{right:94%}}
 }
+
+/* A single pulse traverses the active edges on each test. */
+.graph-actions {display:flex;align-items:center;gap:18px}
+#run-test {background:#087447;color:white;padding:0 14px;border:1px solid #65dd98;font-weight:600}
+#wires {fill:none;stroke-linecap:round}
+.wire {stroke:#649f8b;stroke-width:2}
+.wire[data-state=Fail] {stroke:#be747e}
+.wire[data-state=Skipped] {stroke:#575461;stroke-dasharray:5 9}
+.spark {opacity:0;stroke:#efffff;stroke-width:3;stroke-dasharray:22 130;filter:drop-shadow(0 0 3px #62ffac) drop-shadow(0 0 5px #42ffad)}
+.spark[data-state=Fail] {filter:drop-shadow(0 0 3px #ff6666) drop-shadow(0 0 5px #ff8080)}
+.node {--charge:#86ffc1;--delay:0ms}
+.node[data-state=Fail] {--charge:#ff9098}
+.parse {--delay:440ms}
+.check {--delay:880ms}
+.result {--delay:1320ms}
+
+@media(prefers-reduced-motion:no-preference){
+  .running .spark:not([data-state=Skipped]) {animation:electric 480ms linear var(--delay)}
+  .running .node:not([data-state=Skipped]) {animation:energize 620ms ease-out var(--delay)}
+  .running .node:not([data-state=Skipped]) .port:before {animation:energize 420ms ease-out var(--delay)}
+  @keyframes electric {
+    0% {stroke-dashoffset:22;opacity:0}
+    12%,85% {opacity:1}
+    100% {stroke-dashoffset:-100;opacity:0}
+  }
+  @keyframes energize {
+    15% {border-color:var(--charge);box-shadow:0 0 20px color-mix(in srgb,var(--charge) 30%,transparent),inset 0 0 14px color-mix(in srgb,var(--charge) 12%,transparent)}
+  }
+  button,a,summary,.port:before {transition:background-color .2s,color .2s,border-color .2s,box-shadow .2s,translate .2s}
+  .button:hover,.examples button:hover,#run-test:hover {translate:0 -2px}
+  .guide:hover {translate:5px 0}
+  .curves path {transition:stroke .3s}
+  .study circle {transition:cx .4s,cy .4s}
+  .columns svg {transition:transform .3s}
+  .columns>div:hover svg {transform:translateY(-4px)}
+}
